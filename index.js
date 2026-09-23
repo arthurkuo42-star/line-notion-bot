@@ -12,6 +12,7 @@ const {
   createExpensePage,
   updateClaimStatus,
   getExpenseOptions,
+  readExpenseProps,
   convertExpenseToNote,
   appendFileToPage,
 } = require("./notion");
@@ -37,11 +38,64 @@ const pendingDecision = new Map();
 
 const BUFFER_WINDOW = 7000;
 
+// ── 使用者白名單 ──────────────────────────────────
+// 這個 bot 會寫入律師個人的 Notion（待辦、記帳、附件），不能讓任何加好友的人都能用。
+// ALLOWED_USER_IDS 以逗號分隔；未設定時全部放行，但會在 log 印出 userId 方便設定。
+const ALLOWED_USER_IDS = new Set(
+  (process.env.ALLOWED_USER_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
+function isAllowed(userId) {
+  if (ALLOWED_USER_IDS.size === 0) {
+    console.warn(`⚠️ 未設定 ALLOWED_USER_IDS，放行 userId=${userId}`);
+    return true;
+  }
+  if (ALLOWED_USER_IDS.has(userId)) return true;
+  console.warn(`⛔ 拒絕非白名單使用者 userId=${userId}`);
+  return false;
+}
+
+// ── LINE 重送去重 ────────────────────────────────
+// LINE 重送同一事件時 webhookEventId 不變，記住最近處理過的避免重複建頁
+const seenEventIds = new Set();
+function isDuplicate(event) {
+  const id = event.webhookEventId;
+  if (!id) return false;
+  if (seenEventIds.has(id)) return true;
+  seenEventIds.add(id);
+  if (seenEventIds.size > 500) seenEventIds.delete(seenEventIds.values().next().value);
+  return false;
+}
+
+// 不讓錯誤靜默：至少回報使用者一則失敗訊息
+async function notifyError(userId, err, context) {
+  console.error(`${context}：`, err?.body || err);
+  if (!userId) return;
+  try {
+    await lineClient.pushMessage({
+      to: userId,
+      messages: [
+        {
+          type: "text",
+          text: "⚠️ 剛才那筆處理時發生錯誤，沒有存進去。可以再傳一次，或改用文字「支出 品項 金額」。",
+        },
+      ],
+    });
+  } catch (notifyErr) {
+    console.error("錯誤通知也失敗：", notifyErr?.body || notifyErr);
+  }
+}
+
 // ── Webhook ────────────────────────────────────────
 app.post("/webhook", line.middleware(lineConfig), async (req, res) => {
   res.sendStatus(200);
   const events = req.body.events;
   for (const event of events) {
+    const uid = event?.source?.userId;
+    if (!isAllowed(uid) || isDuplicate(event)) continue;
     try {
       if (event.type === "postback") {
         await handlePostback(event);
@@ -49,24 +103,7 @@ app.post("/webhook", line.middleware(lineConfig), async (req, res) => {
         await handleEvent(event);
       }
     } catch (err) {
-      console.error("處理事件錯誤：", err?.body || err);
-      // 不讓錯誤靜默：至少回報使用者一則失敗訊息
-      const uid = event?.source?.userId;
-      if (uid) {
-        try {
-          await lineClient.pushMessage({
-            to: uid,
-            messages: [
-              {
-                type: "text",
-                text: "⚠️ 剛才那筆處理時發生錯誤，沒有存進去。可以再傳一次，或改用文字「記帳 品項 金額」。",
-              },
-            ],
-          });
-        } catch (notifyErr) {
-          console.error("錯誤通知也失敗：", notifyErr?.body || notifyErr);
-        }
-      }
+      await notifyError(uid, err, "處理事件錯誤");
     }
   }
 });
@@ -169,7 +206,11 @@ function addToBuffer(userId, message) {
   buffer.messages.push(message);
 
   if (buffer.timer) clearTimeout(buffer.timer);
-  buffer.timer = setTimeout(() => flushBuffer(userId), BUFFER_WINDOW);
+  // setTimeout 裡的錯誤不會被 webhook 的 try/catch 接到；沒接住會變成
+  // unhandled rejection，Node 直接讓整個服務崩潰重啟、使用者收不到任何回覆
+  buffer.timer = setTimeout(() => {
+    flushBuffer(userId).catch((err) => notifyError(userId, err, "合併處理錯誤"));
+  }, BUFFER_WINDOW);
 }
 
 async function flushBuffer(userId) {
@@ -242,6 +283,7 @@ async function processSeparate(userId, messages) {
       const result = await parseTaskFromMessage(msg.content);
 
       if (result.is_task) {
+        result.title = result.title || msg.content.slice(0, 50);
         const page = await createTaskPage(result.title, result.due_date);
         const dueDateStr = result.due_date
           ? `📅 截止：${result.due_date}`
@@ -330,7 +372,7 @@ async function tryHandleAsExpense(userId, msg) {
 
   await lineClient.pushMessage({
     to: userId,
-    messages: [buildExpenseFlex(page, data)],
+    messages: [buildExpenseFlex(page)],
   });
   return { handled: true };
 }
@@ -383,7 +425,7 @@ async function handleTextExpense(userId, body) {
 
   await lineClient.pushMessage({
     to: userId,
-    messages: [buildExpenseFlex(page, data)],
+    messages: [buildExpenseFlex(page)],
   });
 }
 
@@ -431,7 +473,9 @@ async function handlePostback(event) {
 }
 
 // ── Flex 記帳確認卡片 ────────────────────────────────
-function buildExpenseFlex(page, data) {
+// 卡片內容以 Notion 實際寫入的值為準（不是 AI 原始輸出），兩邊顯示才會一致
+function buildExpenseFlex(page) {
+  const data = readExpenseProps(page);
   const amountStr =
     data.amount != null ? `NT$ ${data.amount.toLocaleString("en-US")}` : "金額未辨識";
 
@@ -452,7 +496,7 @@ function buildExpenseFlex(page, data) {
   addRow("分類", data.category);
   addRow("帳戶", data.account);
   addRow("日期", data.date);
-  addRow("繳款截止", data.dueDate);
+  addRow("付款日", data.payDate);
   addRow("備註", data.note);
 
   const data0 = `page=${page.id}`;
@@ -540,6 +584,11 @@ function getMimeType(fileName) {
 registerArchiveBot(app);
 
 app.get("/", (req, res) => res.send("LINE Notion Bot 運作中 ✅"));
+
+// 最後防線：漏網的非同步錯誤只記 log，不讓整個服務崩潰（記憶體中的合併狀態會全部遺失）
+process.on("unhandledRejection", (err) => {
+  console.error("未處理的非同步錯誤：", err?.body || err);
+});
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));

@@ -131,6 +131,24 @@ async function createExpensePage(data) {
   return page;
 }
 
+// 從 Notion 回傳的頁面讀出實際寫入的值，讓 LINE 卡片與 Notion 一致
+// （被過濾掉的選項、日期併入付款日等都會如實反映）
+function readExpenseProps(page) {
+  const p = page.properties || {};
+  const text = (prop) => (prop?.[prop.type] || []).map((t) => t.plain_text).join("");
+  const titleProp = Object.values(p).find((prop) => prop.type === "title");
+  return {
+    title: text(titleProp),
+    amount: p["金額"]?.number ?? null,
+    type: p["類型"]?.select?.name || null,
+    category: p["分類"]?.select?.name || null,
+    account: p["帳戶/負債"]?.select?.name || null,
+    date: p["日期"]?.date?.start || null,
+    payDate: p["付款日"]?.date?.start || null,
+    note: p["備註"] ? text(p["備註"]) : null,
+  };
+}
+
 // 更新記帳頁面的「請款狀態」（未請款/不需請款/已請款）
 async function updateClaimStatus(pageId, statusName) {
   await notion.pages.update({
@@ -142,11 +160,29 @@ async function updateClaimStatus(pageId, statusName) {
 }
 
 // 誤判補救：把已建的記帳頁面搬到 note database 不方便（跨庫無法直接 move），
-// 改為在 note database 另建一頁保存內容，並封存原記帳頁。
+// 改為在 note database 另建一頁，把原頁附的照片/PDF 複製過去，再封存原記帳頁。
+// 附件先複製成功才封存，避免檔案隨封存頁一起消失。
 async function convertExpenseToNote(expensePageId, title, content = null) {
-  await notion.pages.update({ page_id: expensePageId, archived: true });
   const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Taipei" });
-  return createTaskPage(title || "改存備忘", today, content);
+  const note = await createTaskPage(title || "改存備忘", today, content);
+  await copyFileBlocks(expensePageId, note.id);
+  await notion.pages.update({ page_id: expensePageId, archived: true });
+  return note;
+}
+
+// 下載來源頁面上 Notion 託管的 image/pdf/file 區塊，重新上傳到目標頁面
+async function copyFileBlocks(fromPageId, toPageId) {
+  const { results } = await notion.blocks.children.list({ block_id: fromPageId, page_size: 100 });
+  for (const block of results) {
+    const inner = block[block.type];
+    if (!["image", "pdf", "file"].includes(block.type) || inner?.type !== "file") continue;
+
+    const res = await axios.get(inner.file.url, { responseType: "arraybuffer" });
+    const mimeType = res.headers["content-type"] || "application/octet-stream";
+    const fileName =
+      inner.name || decodeURIComponent(new URL(inner.file.url).pathname.split("/").pop());
+    await appendFileToPage(toPageId, Buffer.from(res.data), mimeType, fileName);
+  }
 }
 
 // ── 共用：上傳檔案並附到指定頁面 ─────────────────────
@@ -220,6 +256,7 @@ module.exports = {
   createExpensePage,
   updateClaimStatus,
   getExpenseOptions,
+  readExpenseProps,
   convertExpenseToNote,
   appendFileToPage,
 };
