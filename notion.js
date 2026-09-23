@@ -7,17 +7,35 @@ const notion = new Client({ auth: process.env.NOTION_TOKEN });
 const NOTE_DATABASE_ID = process.env.NOTION_DATABASE_ID;
 const EXPENSE_DATABASE_ID = process.env.NOTION_EXPENSE_DATABASE_ID;
 
-// 記帳資料庫既有選項（防呆：AI 給出清單外的值就略過該欄，避免 Notion select 驗證直接報錯）
-const VALID_TYPES = ["支出", "收入", "轉帳", "投資"];
-const VALID_CATEGORIES = [
-  "房貸", "青創貸款", "汽車貸款", "信用卡帳單", "投資",
-  "生活", "保險", "交通", "稅費", "BNI",
-];
-const VALID_ACCOUNTS = [
-  "房屋貸款", "房屋貸款(第二筆)", "青創貸款(台銀-1)", "青創貸款(台銀-2)",
-  "汽車貸款", "信用卡-台新", "信用卡-國泰", "信用卡-中信", "信用卡-玉山",
-  "信用卡-華南", "信用卡-富邦", "現金/活存", "投資帳戶", "信用卡-永豐",
-];
+// 記帳資料庫的欄位與選項一律以 Notion 實際 schema 為準（快取 5 分鐘）。
+// 在 Notion 增刪欄位或選項不必改程式；不存在的欄位/選項直接略過，
+// 避免「xxx is not a property that exists」讓整筆寫入失敗（2026-09 踩坑）。
+const SCHEMA_TTL = 5 * 60 * 1000;
+let expenseSchemaCache = { at: 0, props: null };
+
+async function getExpenseSchema() {
+  if (expenseSchemaCache.props && Date.now() - expenseSchemaCache.at < SCHEMA_TTL) {
+    return expenseSchemaCache.props;
+  }
+  const db = await notion.databases.retrieve({ database_id: EXPENSE_DATABASE_ID });
+  expenseSchemaCache = { at: Date.now(), props: db.properties };
+  return db.properties;
+}
+
+function optionNames(prop) {
+  if (!prop) return [];
+  return (prop[prop.type]?.options || []).map((o) => o.name);
+}
+
+// 給 AI 的選項清單，讓它只能從資料庫現有選項挑
+async function getExpenseOptions() {
+  const props = await getExpenseSchema();
+  return {
+    types: optionNames(props["類型"]),
+    categories: optionNames(props["分類"]),
+    accounts: optionNames(props["帳戶/負債"]),
+  };
+}
 
 // ── note database（原有待辦/備忘）────────────────────
 async function createTaskPage(title, dueDate, content = null) {
@@ -51,10 +69,9 @@ async function createTaskPage(title, dueDate, content = null) {
 }
 
 // ── 記帳資料庫（泓志記帳｜收支與負債）─────────────────
-// data 欄位對齊資料庫 schema：
-//   名稱(title)、金額(number)、類型(select)、分類(select)、
-//   帳戶/負債(select)、日期(date)、付款日(date)、
-//   請款狀態(status)、是否已入帳(checkbox)、備註(text)
+// 預期欄位：名稱(title)、金額(number)、類型(select)、分類(select)、
+//   帳戶/負債(select)、付款日(date)、請款狀態(status)、備註(text)
+// 實際寫入前會比對 schema，資料庫沒有的欄位或選項一律略過。
 async function createExpensePage(data) {
   const {
     title,
@@ -67,39 +84,43 @@ async function createExpensePage(data) {
     note,
   } = data;
 
-  const safeType = VALID_TYPES.includes(type) ? type : "支出";
+  const props = await getExpenseSchema();
+  const has = (name, propType) => props[name]?.type === propType;
+  const hasOption = (name, value) => !!value && optionNames(props[name]).includes(value);
+  const titleKey = Object.keys(props).find((k) => props[k].type === "title");
 
   const properties = {
-    名稱: {
+    [titleKey]: {
       title: [{ text: { content: title || "未命名支出" } }],
-    },
-    類型: {
-      select: { name: safeType },
-    },
-    請款狀態: {
-      status: { name: "未請款" },
-    },
-    是否已入帳: {
-      checkbox: false,
     },
   };
 
-  if (typeof amount === "number" && !Number.isNaN(amount)) {
+  const safeType = hasOption("類型", type) ? type : "支出";
+  if (hasOption("類型", safeType)) {
+    properties["類型"] = { select: { name: safeType } };
+  }
+  if (hasOption("請款狀態", "未請款")) {
+    properties["請款狀態"] = { status: { name: "未請款" } };
+  }
+  if (has("金額", "number") && typeof amount === "number" && !Number.isNaN(amount)) {
     properties["金額"] = { number: amount };
   }
-  if (category && VALID_CATEGORIES.includes(category)) {
+  if (hasOption("分類", category)) {
     properties["分類"] = { select: { name: category } };
   }
-  if (account && VALID_ACCOUNTS.includes(account)) {
+  if (hasOption("帳戶/負債", account)) {
     properties["帳戶/負債"] = { select: { name: account } };
   }
-  if (date) {
+  // 有「日期」欄就分開寫；沒有就併進「付款日」（帳單以繳款截止日優先，否則用消費日）
+  if (has("日期", "date") && date) {
     properties["日期"] = { date: { start: date } };
+    if (dueDate && has("付款日", "date")) {
+      properties["付款日"] = { date: { start: dueDate } };
+    }
+  } else if (has("付款日", "date") && (dueDate || date)) {
+    properties["付款日"] = { date: { start: dueDate || date } };
   }
-  if (dueDate) {
-    properties["付款日"] = { date: { start: dueDate } };
-  }
-  if (note) {
+  if (has("備註", "rich_text") && note) {
     properties["備註"] = { rich_text: [{ text: { content: note.slice(0, 2000) } }] };
   }
 
@@ -116,16 +137,6 @@ async function updateClaimStatus(pageId, statusName) {
     page_id: pageId,
     properties: {
       請款狀態: { status: { name: statusName } },
-    },
-  });
-}
-
-// 更新記帳頁面的「是否已入帳」（繳款單是否已繳費）
-async function updatePaidStatus(pageId, paid) {
-  await notion.pages.update({
-    page_id: pageId,
-    properties: {
-      是否已入帳: { checkbox: !!paid },
     },
   });
 }
@@ -208,7 +219,7 @@ module.exports = {
   createTaskPage,
   createExpensePage,
   updateClaimStatus,
-  updatePaidStatus,
+  getExpenseOptions,
   convertExpenseToNote,
   appendFileToPage,
 };

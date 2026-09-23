@@ -4,11 +4,18 @@ const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6";
 
-// 記帳資料庫現有的選項（讓 AI 只能從中挑，避免產生新選項）
-const CATEGORY_OPTIONS = [
-  "房貸", "青創貸款", "汽車貸款", "信用卡帳單", "投資",
-  "生活", "保險", "交通", "稅費", "BNI",
-];
+// 記帳選項由 notion.getExpenseOptions() 即時帶入（types / categories / accounts），
+// 讓 AI 只能從資料庫現有選項挑。以下是各欄位的判斷提示。
+const EXPENSE_HINTS = `判斷提示：
+- 類型：信用卡「月帳單」、貸款繳款單、一般消費→支出；單筆「刷卡簽單/刷卡消費明細」→刷卡紀錄-支出；現金收據→現金記錄-支出；收款/薪資/退款→收入。清單沒有的值不要填。
+- 分類：水電瓦斯電信/餐飲/一般消費→生活；停車加油過路→交通；各類保費→保險；所得稅牌照稅房屋稅→稅費；BNI相關費用→BNI；名牌精品→精品；機票住宿行程→旅遊；產檢/母嬰用品→懷孕/母嬰；事務所房租/文具/營運費用→事務所。信用卡月帳單通常沒有單一分類，填 null。
+- 帳戶/負債：信用卡帳單或刷卡簽單看發卡銀行（例：玉山→信用卡-玉山）；房貸/青創/車貸繳款單對應貸款項目；看不出來填 null。`;
+
+function optionsBlock(options = {}) {
+  return `類型選項：${JSON.stringify(options.types || [])}
+分類選項：${JSON.stringify(options.categories || [])}
+帳戶/負債選項：${JSON.stringify(options.accounts || [])}`;
+}
 
 function todayInTaipei() {
   return new Date().toLocaleDateString("zh-TW", {
@@ -79,7 +86,7 @@ async function parseTaskFromMessage(message) {
 
 // ── 圖片/PDF：辨識是否為發票/繳款單並抽取欄位 ───────────
 // buffer: 檔案內容；mimeType: image/* 或 application/pdf
-async function parseInvoiceFromFile(buffer, mimeType) {
+async function parseInvoiceFromFile(buffer, mimeType, options) {
   const base64 = buffer.toString("base64");
   const isPdf = mimeType === "application/pdf";
 
@@ -102,13 +109,17 @@ async function parseInvoiceFromFile(buffer, mimeType) {
   "is_expense": true,
   "title": "店家或項目名稱，20字以內",
   "amount": 總金額數字（只填數字，不含符號逗號；抓不到填 null）,
-  "category": 從這個清單擇一最貼切者，抓不準填 null：${JSON.stringify(CATEGORY_OPTIONS)},
+  "type": "從類型選項擇一",
+  "category": "從分類選項擇一，抓不準填 null",
+  "account": "從帳戶/負債選項擇一，抓不準填 null",
   "date": "消費/開立日期 YYYY-MM-DD，抓不到填 null",
   "due_date": "繳款截止日 YYYY-MM-DD（帳單/繳款單才有），沒有填 null",
   "note": "發票號碼、期別、卡號末四碼等可補充的備註，沒有填 null"
 }
 
-分類判斷提示：水電瓦斯電信/一般消費→生活；停車加油過路→交通；各類保費→保險；信用卡帳單→信用卡帳單；所得稅牌照稅房屋稅→稅費；BNI相關費用→BNI。
+${optionsBlock(options)}
+
+${EXPENSE_HINTS}
 
 如果不是消費憑證（例如是一般照片、文件、合約、筆記），只回傳：
 {
@@ -135,7 +146,7 @@ async function parseInvoiceFromFile(buffer, mimeType) {
 }
 
 // ── 文字指令記帳：「記帳 午餐 150」之類 ────────────────
-async function parseExpenseFromText(message) {
+async function parseExpenseFromText(message, options) {
   const response = await client.messages.create({
     model: MODEL,
     max_tokens: 512,
@@ -150,10 +161,16 @@ async function parseExpenseFromText(message) {
 {
   "title": "項目名稱，20字以內",
   "amount": 金額數字（抓不到填 null）,
-  "category": 從清單擇一，抓不準填 null：${JSON.stringify(CATEGORY_OPTIONS)},
+  "type": "從類型選項擇一；訊息以「收入」開頭就填收入，否則通常是支出",
+  "category": "從分類選項擇一，抓不準填 null",
+  "account": "從帳戶/負債選項擇一，有提到付款方式（刷哪張卡、現金）才填，否則 null",
   "date": "日期 YYYY-MM-DD，沒提到就用今天",
   "note": "補充備註或 null"
 }
+
+${optionsBlock(options)}
+
+${EXPENSE_HINTS}
 
 訊息內容：${message}`,
       },

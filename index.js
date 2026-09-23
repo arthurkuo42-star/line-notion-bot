@@ -11,7 +11,7 @@ const {
   createTaskPage,
   createExpensePage,
   updateClaimStatus,
-  updatePaidStatus,
+  getExpenseOptions,
   convertExpenseToNote,
   appendFileToPage,
 } = require("./notion");
@@ -103,9 +103,11 @@ async function handleEvent(event) {
       return;
     }
 
-    // 手動記帳指令：「記帳 午餐 150」
-    if (text.startsWith("記帳")) {
-      await handleTextExpense(userId, text.replace(/^記帳[:：\s]*/, ""));
+    // 手動記帳指令：「記帳 午餐 150」「支出 午餐 150」「收入 顧問費 30000」
+    const expenseMatch = text.match(/^(記帳|支出|收入)[:：\s]*/);
+    if (expenseMatch) {
+      const prefix = expenseMatch[1] === "收入" ? "收入 " : "";
+      await handleTextExpense(userId, prefix + text.slice(expenseMatch[0].length));
       return;
     }
 
@@ -288,7 +290,7 @@ async function processSeparate(userId, messages) {
 async function tryHandleAsExpense(userId, msg) {
   let parsed;
   try {
-    parsed = await parseInvoiceFromFile(msg.buffer, msg.mimeType);
+    parsed = await parseInvoiceFromFile(msg.buffer, msg.mimeType, await loadExpenseOptions());
   } catch (err) {
     console.error("發票辨識失敗，改存 note：", err);
     return { handled: false, reason: `辨識出錯（${err.message || err}）` };
@@ -301,7 +303,9 @@ async function tryHandleAsExpense(userId, msg) {
   const data = {
     title: parsed.title || "未命名支出",
     amount: parsed.amount != null ? Number(parsed.amount) : null,
+    type: parsed.type || "支出",
     category: parsed.category || null,
+    account: parsed.account || null,
     date: parsed.date || getTodayISO(),
     dueDate: parsed.due_date || null,
     note: parsed.note || null,
@@ -336,14 +340,14 @@ async function handleTextExpense(userId, body) {
   if (!body.trim()) {
     await lineClient.pushMessage({
       to: userId,
-      messages: [{ type: "text", text: "請在「記帳」後面接內容，例如：記帳 午餐 150" }],
+      messages: [{ type: "text", text: "請在「記帳／支出／收入」後面接內容，例如：支出 午餐 150" }],
     });
     return;
   }
 
   let parsed;
   try {
-    parsed = await parseExpenseFromText(body);
+    parsed = await parseExpenseFromText(body, await loadExpenseOptions());
   } catch (err) {
     console.error("文字記帳解析失敗：", err);
     await lineClient.pushMessage({
@@ -356,18 +360,41 @@ async function handleTextExpense(userId, body) {
   const data = {
     title: parsed.title || body.slice(0, 20),
     amount: parsed.amount != null ? Number(parsed.amount) : null,
+    type: parsed.type || "支出",
     category: parsed.category || null,
+    account: parsed.account || null,
     date: parsed.date || getTodayISO(),
     dueDate: null,
     note: parsed.note || null,
   };
 
-  const page = await createExpensePage(data);
+  let page;
+  try {
+    page = await createExpensePage(data);
+  } catch (err) {
+    console.error("文字記帳寫入失敗：", err?.body || err);
+    const detail = err?.body || err?.message || String(err);
+    await lineClient.pushMessage({
+      to: userId,
+      messages: [{ type: "text", text: `⚠️ 寫入記帳庫失敗（${String(detail).slice(0, 120)}）` }],
+    });
+    return;
+  }
 
   await lineClient.pushMessage({
     to: userId,
     messages: [buildExpenseFlex(page, data)],
   });
+}
+
+// 讀不到 schema 時給空清單，AI 照樣萃取，寫入時再由 createExpensePage 過濾
+async function loadExpenseOptions() {
+  try {
+    return await getExpenseOptions();
+  } catch (err) {
+    console.error("讀取記帳庫選項失敗：", err?.body || err);
+    return {};
+  }
 }
 
 // ── Postback：按鈕改狀態 ─────────────────────────────
@@ -379,15 +406,13 @@ async function handlePostback(event) {
 
   let replyText = "";
   try {
-    if (action === "claim_done") {
+    // 「paid」是舊卡片的「已繳費／已入帳」按鈕，資料庫已無該欄，併入已請款
+    if (action === "claim_done" || action === "paid") {
       await updateClaimStatus(pageId, "已請款");
       replyText = "✅ 已標記為「已請款」";
     } else if (action === "claim_none") {
       await updateClaimStatus(pageId, "不需請款");
       replyText = "✅ 已標記為「不需請款」";
-    } else if (action === "paid") {
-      await updatePaidStatus(pageId, true);
-      replyText = "✅ 已標記為「已繳費／已入帳」";
     } else if (action === "not_expense") {
       await convertExpenseToNote(pageId, "改存備忘");
       replyText = "↩️ 已從記帳移除，改存為備忘筆記。";
@@ -423,7 +448,9 @@ function buildExpenseFlex(page, data) {
       ],
     });
   };
+  addRow("類型", data.type);
   addRow("分類", data.category);
+  addRow("帳戶", data.account);
   addRow("日期", data.date);
   addRow("繳款截止", data.dueDate);
   addRow("備註", data.note);
@@ -458,10 +485,9 @@ function buildExpenseFlex(page, data) {
             spacing: "sm",
             contents: [
               flexButton("不需請款", `action=claim_none&${data0}`, "secondary"),
-              flexButton("已請款", `action=claim_done&${data0}`, "primary"),
+              flexButton("已請款／已繳費", `action=claim_done&${data0}`, "primary"),
             ],
           },
-          flexButton("💰 已繳費／已入帳", `action=paid&${data0}`, "primary"),
           flexButton("❌ 這不是記帳", `action=not_expense&${data0}`, "link"),
         ],
       },
