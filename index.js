@@ -7,6 +7,7 @@ const {
   parseExpenseFromText,
 } = require("./claude");
 const { registerArchiveBot } = require("./archive");
+const { registerAssistantBot } = require("./assistant");
 const {
   createTaskPage,
   createExpensePage,
@@ -582,6 +583,9 @@ function getMimeType(fileName) {
 
 // 泓品收發：LINE 檔案自動歸檔（第二個 channel，環境變數未設定時不啟動）
 registerArchiveBot(app);
+
+// 泓品小幫手：開庭回報（第三個 channel，環境變數未設定時不啟動）
+registerAssistantBot(app);
 
 app.get("/", (req, res) => res.send("LINE Notion Bot 運作中 ✅"));
 

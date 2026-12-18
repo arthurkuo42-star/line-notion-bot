@@ -1,0 +1,146 @@
+// 小幫手完整流程模擬：假的行事曆、Notion、AI、LINE，不需要任何金鑰
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+
+function mock(rel, exports) {
+  const file = require.resolve(path.join(__dirname, "..", "assistant", rel));
+  require.cache[file] = { id: file, filename: file, loaded: true, exports };
+}
+
+// ── 假資料 ──────────────────────────────────────────
+const now = Date.now();
+const iso = (ms) => new Date(ms).toISOString();
+const events = [
+  // 2 小時前結束 → 該問
+  { id: "ev1", summary: "115訴4768 行股 言詞辯論 王小明", start: { dateTime: iso(now - 3 * 3600e3) }, end: { dateTime: iso(now - 2 * 3600e3) } },
+  // 剛結束 30 分鐘 → 還不到時間
+  { id: "ev2", summary: "115上72 民盈股 準備程序", start: { dateTime: iso(now - 3600e3) }, end: { dateTime: iso(now - 0.5 * 3600e3) } },
+  // 取消 → 不問
+  { id: "ev3", summary: "（取消）113重訴76 言詞辯論", start: { dateTime: iso(now - 5 * 3600e3) }, end: { dateTime: iso(now - 4 * 3600e3) } },
+  // 不是庭期
+  { id: "ev4", summary: "BNI 例會", start: { dateTime: iso(now - 5 * 3600e3) }, end: { dateTime: iso(now - 4 * 3600e3) } },
+];
+
+const logs = new Map();
+let seq = 0;
+const created = [];
+const caseUpdates = [];
+
+mock("calendar.js", { isConfigured: () => true, listEvents: async () => events });
+mock("store.js", {
+  OPEN_STATUSES: ["已詢問", "待選案件", "草稿待確認"],
+  isConfigured: () => true,
+  findLogByKey: async (k) => [...logs.values()].find((l) => l.eventKey === k) || null,
+  createLog: async (f) => {
+    const l = { id: `log${++seq}`, rawText: "", draft: null, ...f };
+    logs.set(l.id, l);
+    return { ...l };
+  },
+  updateLog: async (id, f) => {
+    const l = Object.assign(logs.get(id), f);
+    return { ...l };
+  },
+  getLog: async (id) => ({ ...logs.get(id) }),
+  listOpenLogs: async (lawyer) =>
+    [...logs.values()].filter((l) => l.lawyer === lawyer && ["已詢問", "待選案件", "草稿待確認"].includes(l.status)),
+  listRecentLogs: async () => [...logs.values()],
+  findCasesByCaseNo: async (k) => (k === "115訴4768" ? [{ id: "case1", name: "115C001 王小明 給付價金", caseNo: "115訴4768 行股" }] : []),
+  findCasesByNames: async () => [],
+  getCase: async (id) => ({ id, name: "115C001 王小明 給付價金" }),
+  fillCaseNoIfEmpty: async () => {},
+  updateCaseNextHearing: async (id, when) => caseUpdates.push({ id, when }),
+  createHearingRecord: async (r) => {
+    created.push(r);
+    return { url: "https://notion.so/record1" };
+  },
+});
+mock("ai.js", {
+  canTranscribe: () => false,
+  transcribe: async () => "",
+  summarizeHearing: async (hearing, raw) => ({
+    opponent_points: ["對造主張已給付部分價金"],
+    judge_views: ["法官要求我方說明損害計算"],
+    our_response: ["我方否認收到款項"],
+    todos: [{ task: "提出損害計算書狀", due_date: "2027-01-10" }],
+    next_hearing: { date: "2027-01-20", time: "14:30", type: "言詞辯論" },
+    other_notes: raw.includes("補充") ? "有補充" : null,
+  }),
+});
+
+const { createBot } = require("../assistant");
+
+const pushed = [];
+const replied = [];
+const client = {
+  pushMessage: async (m) => pushed.push(m),
+  replyMessage: async (m) => replied.push(m),
+};
+const cal = { name: "泓品-泓志", id: "cal1", lawyer: "郭律師", lineUserId: "Ukuo", notionUserId: "n1" };
+const bot = createBot({ client, blobClient: {}, askable: [cal], byUser: new Map([["Ukuo", cal]]) });
+
+const msgEvent = (text, userId = "Ukuo") => ({
+  type: "message",
+  replyToken: "rt",
+  source: { type: "user", userId },
+  message: { type: "text", text },
+});
+const postback = (data) => ({ type: "postback", replyToken: "rt", source: { type: "user", userId: "Ukuo" }, postback: { data } });
+
+test("排程只問該問的那一場", async () => {
+  const r = await bot.poll();
+  assert.equal(r.asked, 1);
+  assert.equal(logs.size, 1);
+  const log = [...logs.values()][0];
+  assert.equal(log.caseId, "case1");
+  assert.equal(log.status, "已詢問");
+  assert.equal(pushed.length, 1);
+  assert.match(pushed[0].messages[0].text, /言詞辯論/);
+  assert.match(pushed[0].messages[0].text, /王小明/);
+
+  // 再跑一次不會重問
+  const r2 = await bot.poll();
+  assert.equal(r2.asked, 0);
+  assert.equal(pushed.length, 1);
+});
+
+test("陌生人傳訊息不理會", async () => {
+  const before = replied.length;
+  await bot.handleEvent(msgEvent("你好", "Ustranger"));
+  assert.equal(replied.length, before);
+});
+
+test("律師回覆 → 等 20 秒整理 → 草稿卡片 → 寫入 Notion", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await bot.handleEvent(msgEvent("對造說已經付了一部分，法官要我們算損害"));
+  await bot.handleEvent(msgEvent("補充：下次 1/20 下午兩點半言詞辯論"));
+  assert.match(replied.at(-1).messages[0].text, /整理中/);
+
+  t.mock.timers.tick(20 * 1000);
+  // 讓 processReply 的非同步步驟跑完
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+
+  const log = [...logs.values()][0];
+  assert.equal(log.status, "草稿待確認");
+  assert.match(log.rawText, /補充/);
+  const card = pushed.at(-1).messages[0];
+  assert.equal(card.type, "flex");
+  assert.match(JSON.stringify(card), /寫入 Notion/);
+
+  await bot.handleEvent(postback(`a=confirm&r=${log.id}`));
+  assert.equal(created.length, 1);
+  assert.equal(created[0].caseId, "case1");
+  assert.equal(created[0].notionUserId, "n1");
+  assert.deepEqual(caseUpdates, [{ id: "case1", when: "2027-01-20T14:30:00+08:00" }]);
+  assert.equal(logs.get(log.id).status, "已寫入");
+  assert.match(replied.at(-1).messages[0].text, /已寫入/);
+
+  // 連按第二次不會重複寫
+  await bot.handleEvent(postback(`a=confirm&r=${log.id}`));
+  assert.equal(created.length, 1);
+});
+
+test("沒有待回報的庭期時，訊息不會被亂記", async () => {
+  await bot.handleEvent(msgEvent("今天天氣很好"));
+  assert.match(replied.at(-1).messages[0].text, /沒有等待回報/);
+});
