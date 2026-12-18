@@ -183,7 +183,7 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
 
     // 4-1 歸檔
     const fileName = rules.archiveFileName(letter);
-    const caseFolder = rules.normalizeDropboxFolder(caseInfo.dropboxPath);
+    const caseFolder = rules.normalizeDropboxFolder(caseInfo.dropboxPath, rules.caseDropboxRoot(env));
     const folder = caseFolder || unsortedFolder(env);
     if (!caseFolder) notes.push("主案件沒有填「Dropbox路徑」，原檔先放「_法院函文待歸檔」");
     let fileLine;

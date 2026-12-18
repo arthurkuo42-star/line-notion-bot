@@ -95,10 +95,19 @@ function archiveFileName(letter) {
   return name.replace(/[\\/:*?"<>|\r\n]/g, "_");
 }
 
-// 主案件的 Dropbox 路徑：去掉結尾斜線；不是 / 開頭的視為無效
-function normalizeDropboxFolder(p) {
-  const s = String(p || "").trim().replace(/\/+$/, "");
-  return s.startsWith("/") ? s : null;
+// 主案件的 Dropbox 路徑
+//   Notion 裡大多填相對路徑（例：01民事案件/115/115A001-○○-給付價金），
+//   相對於事務所根目錄 ASSISTANT_CASE_DROPBOX_ROOT（預設 /泓品法律事務所）
+//   / 開頭的視為完整路徑；網址或空白 → null（改放待歸檔資料夾）
+function caseDropboxRoot(env = process.env) {
+  return String(env.ASSISTANT_CASE_DROPBOX_ROOT || "/泓品法律事務所").trim().replace(/\/+$/, "");
+}
+
+function normalizeDropboxFolder(p, root = caseDropboxRoot()) {
+  const s = String(p || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!s || /^https?:/i.test(s) || s.includes("..")) return null;
+  if (s.startsWith("/")) return s;
+  return `${root}/${s}`;
 }
 
 // ── 律師進度 ─────────────────────────────────────────
@@ -173,6 +182,7 @@ module.exports = {
   actionTitle,
   archiveFileName,
   normalizeDropboxFolder,
+  caseDropboxRoot,
   progressFor,
   deadlineLine,
   summaryText,

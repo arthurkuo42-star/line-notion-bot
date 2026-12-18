@@ -99,6 +99,9 @@ test("律師進度依負責律師", () => {
 
 test("Dropbox 路徑正規化", () => {
   assert.equal(rules.normalizeDropboxFolder("/泓品/案件/A/"), "/泓品/案件/A");
+  assert.equal(rules.normalizeDropboxFolder("01民事案件/115/115A001-甲-給付價金"), "/泓品法律事務所/01民事案件/115/115A001-甲-給付價金");
+  assert.equal(rules.normalizeDropboxFolder("06小卷區/X", rules.caseDropboxRoot({ ASSISTANT_CASE_DROPBOX_ROOT: "/根/" })), "/根/06小卷區/X");
+  assert.equal(rules.normalizeDropboxFolder("01民事案件/../x"), null);
   assert.equal(rules.normalizeDropboxFolder("https://www.dropbox.com/x"), null);
   assert.equal(rules.normalizeDropboxFolder(""), null);
 });
@@ -122,7 +125,7 @@ test("照片＋PDF 合併成一份 PDF", async () => {
 });
 
 // ── 完整流程 ─────────────────────────────────────────
-function setup({ letter = sampleLetter, cases = [{ id: "case1", name: "115C001 王小明", caseNo: "", dropboxPath: "/泓品/案件/王小明", lawyers: [{ id: "u-kuo", name: "郭" }] }], existing = [], dedupe = { verdict: "none" }, env = {} } = {}) {
+function setup({ letter = sampleLetter, cases = [{ id: "case1", name: "115C001 王小明", caseNo: "", dropboxPath: "01民事案件/115/115C001-王小明", lawyers: [{ id: "u-kuo", name: "郭" }] }], existing = [], dedupe = { verdict: "none" }, env = {} } = {}) {
   const pushes = [];
   const replies = [];
   const calls = { receipts: [], actions: [], uploads: [], progress: [], nextHearing: [], caseNoFill: [] };
@@ -177,7 +180,7 @@ test("補正函文：比對到一件 → 歸檔、收文記錄、新增行動", 
   const ctx = setup();
   await sendAndProcess(t, ctx, [fileEvent("Ukuo", "m1"), fileEvent("Ukuo", "m2")]);
   assert.equal(ctx.replies.length, 1, "多頁只回一次「收到」");
-  assert.equal(ctx.calls.uploads[0].path, "/泓品/案件/王小明/115訴4768-20261210王小明法院函文.pdf");
+  assert.equal(ctx.calls.uploads[0].path, "/泓品法律事務所/01民事案件/115/115C001-王小明/115訴4768-20261210王小明法院函文.pdf");
   assert.equal(ctx.calls.receipts[0].title, "20261210-115C001 王小明-補正通知");
   assert.equal(ctx.calls.receipts[0].receiptISO, "2026-12-14");
   const a = ctx.calls.actions[0];
