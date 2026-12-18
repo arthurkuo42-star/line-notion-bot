@@ -207,9 +207,10 @@ async function fillCaseNoIfEmpty(caseId, caseNo) {
 // ── 開庭記錄（寫進案件行動總表，版面比照「開庭記錄」模板）──
 function callout(title, color, items, { todo = false } = {}) {
   const children = [{ type: "divider", divider: {} }];
-  const list = items && items.length ? items : ["（律師未提及）"];
+  const clean = (items || []).map((s) => String(s || "").trim()).filter(Boolean);
+  const list = clean.length ? clean : ["（律師未提及）"];
   for (const item of list) {
-    if (todo && items.length) {
+    if (todo && clean.length) {
       children.push({ type: "to_do", to_do: { rich_text: rt(item), checked: false } });
     } else {
       children.push({ type: "bulleted_list_item", bulleted_list_item: { rich_text: rt(item) } });
@@ -227,7 +228,7 @@ function callout(title, color, items, { todo = false } = {}) {
 }
 
 async function createHearingRecord({ title, caseId, dateISO, notionUserId, draft, rawText, note }) {
-  const todoLines = (draft.todos || []).map((t) => (t.due_date ? `${t.task}（期限 ${t.due_date}）` : t.task));
+  const todoLines = (draft.todos || []).filter((t) => t && t.task).map((t) => (t.due_date ? `${t.task}（期限 ${t.due_date}）` : t.task));
 
   const properties = {
     名稱: { title: rt(title) },

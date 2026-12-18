@@ -20,22 +20,23 @@ const HEARING_TYPES = [
   "審理庭",
   "調查庭",
   "偵查庭",
+  "和解庭",
+  "勘驗庭",
   "言辯",
-  "準備",
   "調解",
   "移調",
   "審理",
-  "審判",
-  "調查",
   "訊問",
   "偵訊",
   "宣判",
-  "勘驗",
-  "和解",
   "開庭",
 ];
+// 「準備」「調查」「審判」「和解」「勘驗」單獨出現太容易誤判（準備書狀、調查證據、和解書），不列入
 
-const SKIP_WORDS = ["取消", "改期", "延期", "撤銷庭期"];
+// 標題有這些字，代表是期限或待辦，不是開庭
+const NOT_HEARING_WORDS = ["書狀", "截止", "期限", "陳報", "繳費", "繳納", "閱卷", "寄出", "送件", "簽署", "提出"];
+
+const SKIP_WORDS = ["取消", "改期", "延期", "撤銷庭期", ...NOT_HEARING_WORDS];
 
 // 法院案號：年度 + 字別 + 號數，容許「年度」「字第」「號」可有可無
 //   115訴4768、115 訴 4768、114年度重家繼訴字第39號、115司家移調5
@@ -45,8 +46,13 @@ const CASE_NO_RE =
 // 找出標題中第一個合理的案號；回傳 { key: "115訴4768", raw: 原文片段 } 或 null
 function findCaseNo(text) {
   if (!text) return null;
-  for (const m of String(text).matchAll(CASE_NO_RE)) {
+  const str = String(text);
+  const re = new RegExp(CASE_NO_RE.source, "g");
+  let m;
+  while ((m = re.exec(str))) {
     const [raw, year, word, num] = m;
+    // 被拒絕時從下一個字重新找，避免「12/22開庭 115訴4768」的 115 被前一段吃掉
+    re.lastIndex = m.index + 1;
     // 年度合理範圍（民國 90～150 年），避免把「12月22日」「10點30分」之類誤判
     const y = Number(year);
     if (y < 90 || y > 150) continue;

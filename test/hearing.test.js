@@ -67,3 +67,15 @@ test("nextPollTime：上班時間每小時 30 分，下班與週末跳到下個�
   assert.equal(h.inPollWindow(T("2026-12-26T10:00:00+08:00"), cfg), false); // 週六
   assert.equal(h.inPollWindow(T("2026-12-22T10:00:00+08:00"), cfg), true);
 });
+
+test("debug：前面有日期也找得到案號；書狀期限不算庭期", () => {
+  const ev = (s) => ({ id: "x", summary: s, start: { dateTime: "2026-12-22T10:00:00+08:00" }, end: { dateTime: "2026-12-22T11:00:00+08:00" } });
+  assert.equal(h.parseCaseNo("12/22開庭 115訴4768"), "115訴4768");
+  assert.equal(h.parseCaseNo("1月5日 準備程序 114重家繼訴39"), "114重家繼訴39");
+  for (const t of ["115訴4768 準備書狀截止", "115訴4768 調查證據聲請", "115訴4768 和解書簽署", "115訴4768 陳報期限"]) {
+    assert.equal(h.toHearing(ev(t)), null, t);
+  }
+  for (const t of ["115訴4768 準備程序", "115訴4768 和解庭", "115訴4768 調查庭", "115訴4768 宣判"]) {
+    assert.ok(h.toHearing(ev(t)), t);
+  }
+});

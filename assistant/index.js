@@ -63,7 +63,9 @@ function registerAssistantBot(app) {
           await bot.handleEvent(event);
         } catch (err) {
           console.error("🤖 小幫手事件錯誤：", err?.body || err?.response?.data || err);
-          await bot.safePush(event?.source?.userId, "⚠️ 小幫手處理時發生錯誤，這則沒有存進去，請再傳一次。");
+          if (byUser.has(event?.source?.userId)) {
+            await bot.safePush(event.source.userId, "⚠️ 小幫手處理時發生錯誤，請稍後再試一次。");
+          }
         }
       }
     }
@@ -76,6 +78,10 @@ function registerAssistantBot(app) {
   if (missing.length) {
     console.log(`🤖 泓品小幫手已接上 LINE，但排程未啟動：缺 ${missing.join("、")}`);
     return;
+  }
+
+  if (process.env.ASSISTANT_SINCE && Number.isNaN(new Date(process.env.ASSISTANT_SINCE).getTime())) {
+    console.error(`⚠️ ASSISTANT_SINCE 格式錯誤（${process.env.ASSISTANT_SINCE}），已忽略。範例：2026-12-21T00:00:00+08:00`);
   }
 
   // 上班時間每小時讀一次；部署時剛好在上班時段內就先讀一次
@@ -117,6 +123,8 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
   const replyBuffers = new Map(); // logId → { timer }
   const appendChains = new Map(); // logId → 寫入原話的 Promise（依序）
   const confirming = new Set(); // 防止「寫入 Notion」連按兩次
+  const answered = new Set(); // 律師已開始回報（有原話）的詢問紀錄 id
+  const seenEvents = new Set(); // LINE 重送同一事件時 webhookEventId 不變
   let polling = false;
   let pollFailures = 0;
 
@@ -130,11 +138,27 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
     }
   }
 
-  function reply(event, messages) {
-    return client.replyMessage({
-      replyToken: event.replyToken,
-      messages: Array.isArray(messages) ? messages : [messages],
-    });
+  // 優先用 reply（不計入官方帳號每月訊息額度）；reply token 過期或失效時改用推播
+  async function reply(event, messages) {
+    const list = Array.isArray(messages) ? messages : [messages];
+    if (event.replyToken) {
+      try {
+        return await client.replyMessage({ replyToken: event.replyToken, messages: list });
+      } catch (err) {
+        console.warn("🤖 reply 失敗，改用推播：", err?.body || err?.message);
+      }
+    }
+    const to = event?.source?.userId;
+    if (to) return client.pushMessage({ to, messages: list });
+  }
+
+  function isDuplicate(event) {
+    const id = event.webhookEventId;
+    if (!id) return false;
+    if (seenEvents.has(id)) return true;
+    seenEvents.add(id);
+    if (seenEvents.size > 500) seenEvents.delete(seenEvents.values().next().value);
+    return false;
   }
 
   const text = (t, extra = {}) => ({ type: "text", text: t.slice(0, 5000), ...extra });
@@ -162,7 +186,8 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
     let asked = 0;
     try {
       const now = new Date();
-      const since = process.env.ASSISTANT_SINCE ? new Date(process.env.ASSISTANT_SINCE) : null;
+      const sinceRaw = process.env.ASSISTANT_SINCE ? new Date(process.env.ASSISTANT_SINCE) : null;
+      const since = sinceRaw && !Number.isNaN(sinceRaw.getTime()) ? sinceRaw : null;
       for (const cal of askable) {
         const events = await calendar.listEvents(cal.id, new Date(now - LOOKBACK_MS), now);
         for (const ev of events) {
@@ -264,9 +289,19 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
           ]
         : [{ label: "這場不用記", data: `a=skip&r=${log.id}`, displayText: "這場不用記" }];
 
+    // 律師正在回報另一場（已有原話、還沒寫入）時，不要把後續訊息改記到這場
+    const current = focus.get(cal.lineUserId);
+    const busy = current && answered.has(current);
+    const finalBody = busy
+      ? `${body}\n\n（您正在回報的上一場還沒寫入，接下來的訊息仍會記在上一場。要改回報這場，請按下方「回報這場」。）`
+      : body;
+    const finalItems = busy
+      ? [{ label: "回報這場", data: `a=focus&r=${log.id}`, displayText: `回報：${log.title}` }, ...items]
+      : items;
+
     try {
-      await client.pushMessage({ to: cal.lineUserId, messages: [text(body, quickReply(items))] });
-      focus.set(cal.lineUserId, log.id);
+      await client.pushMessage({ to: cal.lineUserId, messages: [text(finalBody, quickReply(finalItems))] });
+      if (!busy) focus.set(cal.lineUserId, log.id);
       console.log(`🤖 已詢問 ${cal.lawyer}：${log.title}`);
     } catch (err) {
       console.error("🤖 詢問推播失敗：", err?.body || err);
@@ -277,10 +312,17 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
   // ── 收到律師訊息 ──────────────────────────────────
   async function handleEvent(event) {
     const userId = event?.source?.userId;
+    if (isDuplicate(event)) return;
 
-    // 小幫手只跟律師 1 對 1，不進群組
-    if (event.type === "join" && event.replyToken) {
-      await reply(event, text("泓品小幫手只提供所內律師私訊使用，不在群組運作。"));
+    // 小幫手只跟律師 1 對 1：被拉進群組就說明後離開，避免在群組裡收到案件訊息
+    if (event.type === "join") {
+      if (event.replyToken) await reply(event, text("泓品小幫手只提供所內律師私訊使用，不在群組運作，即將離開。")).catch(() => {});
+      try {
+        if (event.source?.type === "group") await client.leaveGroup(event.source.groupId);
+        else if (event.source?.type === "room") await client.leaveRoom(event.source.roomId);
+      } catch (err) {
+        console.error("🤖 離開群組失敗：", err?.body || err?.message);
+      }
       return;
     }
     if (event.source?.type !== "user") return;
@@ -354,7 +396,8 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
       if (!open || open.length === 0) {
         return respond(text("目前沒有等待回報的庭期。輸入「狀態」可以看最近的庭期。"));
       }
-      pendingText.set(userId, content);
+      const prevPending = pendingText.get(userId);
+      pendingText.set(userId, prevPending ? `${prevPending}\n${content}` : content);
       return respond(
         text(
           `您有 ${open.length} 場庭還沒回報，這段是哪一場的？`,
@@ -381,9 +424,12 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
         await store.updateLog(logId, { rawText, repliedAt: h.tpeISODateTime(new Date()) });
       });
     appendChains.set(logId, next);
-    next.finally(() => {
-      if (appendChains.get(logId) === next) appendChains.delete(logId);
-    });
+    answered.add(logId);
+    next
+      .finally(() => {
+        if (appendChains.get(logId) === next) appendChains.delete(logId);
+      })
+      .catch(() => {});
     scheduleSummary(userId, logId);
     return next;
   }
@@ -456,7 +502,8 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
 
     if (action === "skip") {
       await store.updateLog(logId, { status: "略過", draft: null });
-      focus.delete(userId);
+      if (focus.get(userId) === logId) focus.delete(userId);
+      answered.delete(logId);
       return reply(event, text(`已略過「${log.title}」，不會寫進 Notion。`));
     }
 
@@ -501,19 +548,29 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
         note: log.caseId ? "" : `未連結案件（行事曆案號 ${log.caseNo}）`,
       });
 
+      // 開庭記錄一建好就標「已寫入」：後面的步驟就算失敗，重按也不會重複建頁
+      await store.updateLog(log.id, { status: "已寫入", recordUrl: page.url });
+      if (focus.get(event.source.userId) === log.id) focus.delete(event.source.userId);
+      answered.delete(log.id);
+
       const extras = [];
       if (log.caseId) {
         await store.fillCaseNoIfEmpty(log.caseId, log.caseNo).catch((e) => console.error("補案號失敗：", e?.body || e));
         const nh = log.draft.next_hearing;
-        if (nh?.date && nh.date >= h.tpeISODate(new Date())) {
-          const iso = nh.time ? `${nh.date}T${nh.time}:00+08:00` : nh.date;
-          await store.updateCaseNextHearing(log.caseId, iso);
-          extras.push(`📅 案件「下次開庭」已更新為 ${nh.date}${nh.time ? ` ${nh.time}` : ""}`);
+        const validDate = nh?.date && /^\d{4}-\d{2}-\d{2}$/.test(nh.date);
+        const validTime = nh?.time && /^([01]\d|2[0-3]):[0-5]\d$/.test(nh.time);
+        if (validDate && nh.date >= h.tpeISODate(new Date())) {
+          const iso = validTime ? `${nh.date}T${nh.time}:00+08:00` : nh.date;
+          try {
+            await store.updateCaseNextHearing(log.caseId, iso);
+            extras.push(`📅 案件「下次開庭」已更新為 ${nh.date}${validTime ? ` ${nh.time}` : ""}`);
+          } catch (e) {
+            console.error("更新下次開庭失敗：", e?.body || e);
+            extras.push("⚠️ 案件「下次開庭」沒有更新成功，請到 Notion 手動填寫");
+          }
         }
       }
 
-      await store.updateLog(log.id, { status: "已寫入", recordUrl: page.url });
-      focus.delete(event.source.userId);
       await reply(event, text([`✅ 已寫入 Notion 開庭記錄`, ...extras, page.url].join("\n")));
     } finally {
       confirming.delete(log.id);
@@ -578,13 +635,15 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
   function buildDraftFlex(log, caseInfo) {
     const d = log.draft || {};
     const section = (title, items) => {
-      const list = items && items.length ? items : ["（未提及）"];
+      // LINE Flex 的 text 不能是空字串，AI 偶爾會回空項目
+      const clean = (items || []).map((s) => String(s || "").trim()).filter(Boolean);
+      const list = clean.length ? clean : ["（未提及）"];
       return [
         { type: "text", text: title, weight: "bold", size: "sm", color: "#795935", margin: "md" },
-        ...list.slice(0, 10).map((s) => ({ type: "text", text: `・${s}`, size: "sm", wrap: true })),
+        ...list.slice(0, 10).map((s) => ({ type: "text", text: `・${s.slice(0, 500)}`, size: "sm", wrap: true })),
       ];
     };
-    const todos = (d.todos || []).map((t) => (t.due_date ? `${t.task}（${t.due_date}）` : t.task));
+    const todos = (d.todos || []).filter((t) => t && t.task).map((t) => (t.due_date ? `${t.task}（${t.due_date}）` : t.task));
     const contents = [
       { type: "text", text: "📝 開庭記錄草稿", weight: "bold", color: "#1DB446", size: "sm" },
       { type: "text", text: log.title, weight: "bold", size: "md", wrap: true },
@@ -610,8 +669,8 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
         margin: "md",
       });
     }
-    if (d.other_notes) {
-      contents.push({ type: "text", text: `其他：${d.other_notes}`, size: "sm", wrap: true, margin: "md" });
+    if (d.other_notes && String(d.other_notes).trim()) {
+      contents.push({ type: "text", text: `其他：${String(d.other_notes).slice(0, 500)}`, size: "sm", wrap: true, margin: "md" });
     }
     contents.push({
       type: "text",

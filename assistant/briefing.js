@@ -48,6 +48,15 @@ async function buildBriefing({ now = new Date(), calendars, lawyers, deps }) {
     }
   }
   hearings.sort((a, b) => a.start - b.start);
+  // 同一場庭同時在兩本行事曆（例如兩位律師一起出庭）：只列一次，律師名合併
+  for (let i = hearings.length - 1; i > 0; i--) {
+    const dup = hearings.findIndex((x, j) => j < i && x.caseNo === hearings[i].caseNo && +x.start === +hearings[i].start);
+    if (dup >= 0) {
+      const lawyers = new Set([hearings[dup].cal.lawyer, hearings[i].cal.lawyer]);
+      hearings[dup] = { ...hearings[dup], cal: { ...hearings[dup].cal, lawyer: [...lawyers].join("、") } };
+      hearings.splice(i, 1);
+    }
+  }
 
   // 案號 → 案件（同一次晨報內快取）
   const caseCache = new Map();

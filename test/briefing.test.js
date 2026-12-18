@@ -1,5 +1,7 @@
 // 晨報內容模擬：假行事曆＋假 Notion，檢查四段內容
 const test = require("node:test");
+// 測試時把程式日誌靜音：子程序印大量 emoji 日誌，偶爾會干擾 node --test 的結果傳遞（Node 本身的問題）
+if (!process.env.TEST_VERBOSE) for (const k of ["log", "warn", "error"]) console[k] = () => {};
 const assert = require("node:assert/strict");
 const h = require("../assistant/hearing");
 const { buildBriefing, packMessages } = require("../assistant/briefing");
@@ -57,7 +59,7 @@ const deps = {
 test("晨報四段內容", async () => {
   const sections = await buildBriefing({ now, calendars, lawyers: ["郭律師", "陳律師"], deps });
   const all = sections.join("\n\n");
-  console.log("\n" + all + "\n");
+  if (process.env.TEST_VERBOSE) process.stdout.write("\n" + all + "\n");
 
   assert.match(sections[0], /泓品晨報 12\/22（二）/);
 
@@ -95,4 +97,12 @@ test("nextBriefingTime：週一到週五 07:30，週五之後跳到週一", () =
   assert.equal(h.nextBriefingTime(T("2026-12-22T06:00:00+08:00"), cfg).toISOString(), T("2026-12-22T07:30:00+08:00").toISOString());
   assert.equal(h.nextBriefingTime(T("2026-12-22T07:30:00+08:00"), cfg).toISOString(), T("2026-12-23T07:30:00+08:00").toISOString());
   assert.equal(h.nextBriefingTime(T("2026-12-25T09:00:00+08:00"), cfg).toISOString(), T("2026-12-28T07:30:00+08:00").toISOString());
+});
+
+test("debug：同一場庭在兩本行事曆只列一次", async () => {
+  const same = ev("z", "115訴4768 行股 言詞辯論", "2026-12-22T11:00:00+08:00", "2026-12-22T11:30:00+08:00");
+  const d2 = { ...deps, calendar: { listEvents: async () => [same] } };
+  const sections = await buildBriefing({ now, calendars, lawyers: ["郭律師"], deps: d2 });
+  assert.match(sections[1], /今明庭期（1）/);
+  assert.match(sections[1], /郭律師、陳律師｜言詞辯論/);
 });

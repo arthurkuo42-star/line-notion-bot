@@ -1,5 +1,7 @@
 // 小幫手完整流程模擬：假的行事曆、Notion、AI、LINE，不需要任何金鑰
 const test = require("node:test");
+// 測試時把程式日誌靜音：子程序印大量 emoji 日誌，偶爾會干擾 node --test 的結果傳遞（Node 本身的問題）
+if (!process.env.TEST_VERBOSE) for (const k of ["log", "warn", "error"]) console[k] = () => {};
 const assert = require("node:assert/strict");
 const path = require("node:path");
 
@@ -173,4 +175,59 @@ test("邊界：連傳兩則都存到、整理期間按略過不會被改回、�
   await bot.handleEvent(postback(`a=confirm&r=${log.id}`));
   assert.equal(created.length, before);
   assert.equal(logs.get(log.id).status, "略過");
+});
+
+test("debug：被拉進群組會離開；LINE 重送的事件不重複處理", async () => {
+  const left = [];
+  client.leaveGroup = async (id) => left.push(id);
+  await bot.handleEvent({ type: "join", replyToken: "rt", source: { type: "group", groupId: "G1" } });
+  assert.deepEqual(left, ["G1"]);
+
+  const before = replied.length;
+  const ev = { ...msgEvent("狀態"), webhookEventId: "dup-1" };
+  await bot.handleEvent(ev);
+  await bot.handleEvent(ev);
+  assert.equal(replied.length, before + 1);
+});
+
+test("debug：reply 失敗時改用推播", async () => {
+  const orig = client.replyMessage;
+  client.replyMessage = async () => { throw new Error("Invalid reply token"); };
+  const before = pushed.length;
+  await bot.handleEvent(msgEvent("狀態"));
+  client.replyMessage = orig;
+  assert.equal(pushed.length, before + 1);
+});
+
+test("debug：草稿卡片過濾空字串（LINE 不接受空的 text）", () => {
+  const card = bot.buildDraftFlex(
+    { id: "x", title: "t", draft: { opponent_points: ["", "  "], judge_views: ["法官看法"], our_response: [], todos: [{ task: "" }], other_notes: " " } },
+    null
+  );
+  const texts = [];
+  const walk = (o) => { if (o && typeof o === "object") { if (o.type === "text") texts.push(o.text); Object.values(o).forEach(walk); } };
+  walk(card.contents);
+  assert.ok(texts.every((t) => typeof t === "string" && t.trim().length > 0));
+  assert.ok(texts.includes("・法官看法"));
+});
+
+test("debug：律師正在回報 A 時，新的詢問 B 不會搶走後續訊息", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
+  const s = require("../assistant/store");
+  const A = await s.createLog({ title: "12/24 115訴1 準備程序", status: "已詢問", lawyer: "郭律師", eventKey: "kA" });
+  await bot.handleEvent(postback(`a=focus&r=${A.id}`));
+  await bot.handleEvent(msgEvent("A 的第一段"));
+  await flush();
+
+  // 這時排程問了 B
+  events.push({ id: "evB", summary: "115訴2 言詞辯論", start: { dateTime: new Date(Date.now() - 3 * 3600e3).toISOString() }, end: { dateTime: new Date(Date.now() - 2 * 3600e3).toISOString() } });
+  await bot.poll();
+  const askB = pushed.at(-1).messages[0];
+  assert.match(askB.text, /上一場還沒寫入/);
+  assert.match(JSON.stringify(askB.quickReply), /回報這場/);
+
+  await bot.handleEvent(msgEvent("A 的第二段"));
+  await flush();
+  assert.equal(logs.get(A.id).rawText, "A 的第一段\nA 的第二段");
 });
