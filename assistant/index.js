@@ -114,7 +114,8 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
   const knownKeys = new Set(); // 已建立詢問紀錄的事件鍵（省 Notion 查詢）
   const focus = new Map(); // userId → 律師正在回覆的詢問紀錄 id
   const pendingText = new Map(); // userId → 等律師選場次時暫存的文字
-  const replyBuffers = new Map(); // logId → { texts, timer, userId }
+  const replyBuffers = new Map(); // logId → { timer }
+  const appendChains = new Map(); // logId → 寫入原話的 Promise（依序）
   const confirming = new Set(); // 防止「寫入 Notion」連按兩次
   let polling = false;
   let pollFailures = 0;
@@ -319,10 +320,12 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
       if (!ai.canTranscribe()) {
         return reply(event, text("目前還沒開語音辨識。可以按鍵盤上的麥克風（語音輸入）直接說，會轉成文字傳給我。"));
       }
+      // reply token 只有短時間有效，語音辨識可能很久：先回覆，結果用推播
+      await reply(event, text("🎙 收到語音，辨識中…"));
       const buffer = await collectStream(await blobClient.getMessageContent(msg.id));
       const transcript = await ai.transcribe(buffer, `voice_${msg.id}.m4a`);
-      if (!transcript) return reply(event, text("這段語音聽不出內容，請再錄一次或改打字。"));
-      return receiveReply(event, cal, transcript, { fromVoice: true });
+      if (!transcript) return safePush(userId, "這段語音聽不出內容，請再錄一次或改打字。");
+      return receiveReply({ ...event, replyToken: null }, cal, transcript, { fromVoice: true });
     }
 
     return reply(event, text("開庭回報請用文字或語音。圖片、檔案請放案件的 Dropbox 資料夾。"));
@@ -343,15 +346,16 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
 
   async function receiveReply(event, cal, content, { fromVoice = false } = {}) {
     const userId = event.source.userId;
+    const respond = (messages) =>
+      event.replyToken ? reply(event, messages) : client.pushMessage({ to: userId, messages: [].concat(messages) });
     const { log, open } = await resolveTarget(userId, cal);
 
     if (!log) {
       if (!open || open.length === 0) {
-        return reply(event, text("目前沒有等待回報的庭期。輸入「狀態」可以看最近的庭期。"));
+        return respond(text("目前沒有等待回報的庭期。輸入「狀態」可以看最近的庭期。"));
       }
       pendingText.set(userId, content);
-      return reply(
-        event,
+      return respond(
         text(
           `您有 ${open.length} 場庭還沒回報，這段是哪一場的？`,
           quickReply(
@@ -362,17 +366,36 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
     }
 
     focus.set(userId, log.id);
-    bufferReply(userId, log.id, content);
-    await reply(event, text(fromVoice ? `🎙 收到語音：「${content.slice(0, 200)}${content.length > 200 ? "…" : ""}」\n整理中，稍等一下。` : "收到，整理中，稍等一下（還要補充可以直接繼續傳）。"));
+    await recordReply(userId, log.id, content);
+    await respond(text(fromVoice ? `🎙 收到語音：「${content.slice(0, 200)}${content.length > 200 ? "…" : ""}」\n整理中，稍等一下。` : "收到，整理中，稍等一下（還要補充可以直接繼續傳）。"));
   }
 
-  function bufferReply(userId, logId, content) {
-    const buf = replyBuffers.get(logId) || { texts: [], timer: null, userId };
-    buf.texts.push(content);
+  // 原話一收到就存進 Notion：Railway 剛好重啟也不會掉資料。同一場依序寫入，避免連傳兩則互相覆蓋
+  function recordReply(userId, logId, content) {
+    const prev = appendChains.get(logId) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        const log = await store.getLog(logId);
+        const rawText = log.rawText ? `${log.rawText}\n${content}` : content;
+        await store.updateLog(logId, { rawText, repliedAt: h.tpeISODateTime(new Date()) });
+      });
+    appendChains.set(logId, next);
+    next.finally(() => {
+      if (appendChains.get(logId) === next) appendChains.delete(logId);
+    });
+    scheduleSummary(userId, logId);
+    return next;
+  }
+
+  function scheduleSummary(userId, logId) {
+    const buf = replyBuffers.get(logId) || { timer: null };
     if (buf.timer) clearTimeout(buf.timer);
     buf.timer = setTimeout(() => {
       replyBuffers.delete(logId);
-      processReply(userId, logId, buf.texts.join("\n")).catch(async (err) => {
+      Promise.resolve(appendChains.get(logId))
+        .then(() => processReply(userId, logId))
+        .catch(async (err) => {
         console.error("🤖 整理開庭回報失敗：", err?.body || err);
         await safePush(userId, "⚠️ 整理時發生錯誤，內容已保留。請再傳一句「補充」或稍後重試。");
       });
@@ -380,11 +403,12 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
     replyBuffers.set(logId, buf);
   }
 
-  async function processReply(userId, logId, newText) {
+  async function processReply(userId, logId) {
     const log = await store.getLog(logId);
-    const rawText = log.rawText ? `${log.rawText}\n${newText}` : newText;
-    // 先存原話，AI 失敗也不會掉資料
-    await store.updateLog(logId, { rawText, repliedAt: h.tpeISODateTime(new Date()) });
+    // 整理期間律師可能已按「這場不用記」或已寫入：不要把狀態改回去
+    if (!store.OPEN_STATUSES.includes(log.status)) return;
+    const rawText = log.rawText;
+    if (!rawText) return;
 
     const caseInfo = log.caseId ? await store.getCase(log.caseId).catch(() => null) : null;
     const draft = await ai.summarizeHearing(
@@ -413,12 +437,18 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
     const log = await store.getLog(logId);
     if (log.lawyer !== cal.lawyer) return; // 只能操作自己的庭
 
+    // 已寫入、略過、失敗的庭不能再改（重按「寫入 Notion」由 confirmWrite 回覆已寫入過）
+    const closed = !store.OPEN_STATUSES.includes(log.status);
+    if (closed && !(action === "confirm" && log.status === "已寫入")) {
+      return reply(event, text(`「${log.title}」已經是「${log.status}」，不能再更改。`));
+    }
+
     if (action === "focus") {
       focus.set(userId, logId);
       const pending = pendingText.get(userId);
       pendingText.delete(userId);
       if (pending) {
-        bufferReply(userId, logId, pending);
+        await recordReply(userId, logId, pending);
         return reply(event, text(`好，記在「${log.title}」，整理中。`));
       }
       return reply(event, text(`好，接下來的回覆會記在「${log.title}」。`));

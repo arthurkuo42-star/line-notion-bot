@@ -144,3 +144,33 @@ test("沒有待回報的庭期時，訊息不會被亂記", async () => {
   await bot.handleEvent(msgEvent("今天天氣很好"));
   assert.match(replied.at(-1).messages[0].text, /沒有等待回報/);
 });
+
+test("邊界：連傳兩則都存到、整理期間按略過不會被改回、已結束的庭按鈕無效", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // 造一場新的庭
+  const log = await require("../assistant/store").createLog({
+    title: "12/23 115上72 準備程序", status: "已詢問", lawyer: "郭律師", caseId: "case1", eventKey: "k-edge",
+  });
+  const flush = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
+
+  await bot.handleEvent(postback(`a=focus&r=${log.id}`));
+  await bot.handleEvent(msgEvent("第一則"));
+  await bot.handleEvent(msgEvent("第二則"));
+  await flush();
+  // 原話立刻存進紀錄（不用等 20 秒）
+  assert.equal(logs.get(log.id).rawText, "第一則\n第二則");
+
+  // 整理前律師按「這場不用記」→ 20 秒後的整理不會把狀態改回草稿
+  await bot.handleEvent(postback(`a=skip&r=${log.id}`));
+  t.mock.timers.tick(20 * 1000);
+  await flush();
+  assert.equal(logs.get(log.id).status, "略過");
+
+  // 已略過的庭：選案件、寫入都不能用
+  await bot.handleEvent(postback(`a=pick&r=${log.id}&c=case1`));
+  assert.match(replied.at(-1).messages[0].text, /不能再更改/);
+  const before = created.length;
+  await bot.handleEvent(postback(`a=confirm&r=${log.id}`));
+  assert.equal(created.length, before);
+  assert.equal(logs.get(log.id).status, "略過");
+});

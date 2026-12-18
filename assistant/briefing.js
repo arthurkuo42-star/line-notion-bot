@@ -175,7 +175,7 @@ async function buildBriefing({ now = new Date(), calendars, lawyers, deps }) {
 
     // 反過來：Notion 有下次開庭，但行事曆 14 天內沒有對應的庭
     if (calErrors.length === 0) {
-      const notionCases = await store.listCasesWithNextHearing(todayISO, h.tpeISODate(horizon));
+      const notionCases = await store.listCasesWithNextHearing(todayISO, h.tpeISODate(new Date(horizon.getTime() - 1)));
       for (const c of notionCases) {
         if (calCaseIds.has(c.id)) continue;
         const when = c.nextHearing.length <= 10 ? md(c.nextHearing) : h.fmtTpe(new Date(c.nextHearing));
