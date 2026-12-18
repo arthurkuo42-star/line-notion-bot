@@ -8,6 +8,8 @@
 //   5. 每場庭的狀態都記在 Notion「小幫手詢問紀錄」，重啟不會重複問
 //   6. （階段 2）每日晨報：ASSISTANT_CALENDARS 裡設 "briefing": true 的律師，週一到週五 07:30 收到；
 //      沒設的話不會自動發，但律師傳「晨報」可以隨時手動看
+//   7. （階段 3）法院函文：律師或助理（ASSISTANT_STAFF）傳函文 PDF／照片 → 收文記錄＋行動＋Dropbox 歸檔
+//      預設是測試模式（只回覆預計寫入的內容），ASSISTANT_LETTER_DRYRUN=0 才正式寫入。詳見 letters.js
 //
 // 環境變數（缺任一必要項目則模組不啟動，不影響其他 bot）：見 SETUP-ASSISTANT.md
 const line = require("@line/bot-sdk");
@@ -16,6 +18,8 @@ const store = require("./store");
 const ai = require("./ai");
 const h = require("./hearing");
 const { buildBriefing, packMessages } = require("./briefing");
+const { createLetterFlow } = require("./letters");
+const dropbox = require("../dropbox");
 
 // 往回看 4 天：週五傍晚的庭要到週一早上才問，中間隔了週末
 const LOOKBACK_MS = 4 * 24 * 60 * 60 * 1000;
@@ -37,6 +41,18 @@ function loadCalendars() {
   }
 }
 
+// ASSISTANT_STAFF（JSON 陣列，選填）：可以傳法院函文的助理
+//   [{"name":"助理A","lineUserId":"U..."}]；助理只能用函文功能，不會收到開庭回報
+function loadStaff() {
+  try {
+    const list = JSON.parse(process.env.ASSISTANT_STAFF || "[]");
+    return Array.isArray(list) ? list.filter((s) => s && s.lineUserId) : [];
+  } catch (err) {
+    console.error("⚠️ ASSISTANT_STAFF 不是合法 JSON：", err.message);
+    return [];
+  }
+}
+
 function registerAssistantBot(app) {
   const channelSecret = process.env.ASSISTANT_CHANNEL_SECRET;
   const channelAccessToken = process.env.ASSISTANT_CHANNEL_ACCESS_TOKEN;
@@ -51,7 +67,9 @@ function registerAssistantBot(app) {
   const askable = calendars.filter((c) => c.lineUserId);
   const byUser = new Map(askable.map((c) => [c.lineUserId, c]));
 
-  const bot = createBot({ client, blobClient, calendars, askable, byUser });
+  const staff = loadStaff();
+  const bot = createBot({ client, blobClient, calendars, askable, byUser, staff });
+  console.log(`📨 法院函文：${bot.letters.isDryRun() ? "測試模式（不寫入）" : "正式寫入"}，可傳送者：律師 ${askable.length} 位、助理 ${staff.length} 位`);
 
   app.post(
     "/assistant/webhook",
@@ -63,7 +81,7 @@ function registerAssistantBot(app) {
           await bot.handleEvent(event);
         } catch (err) {
           console.error("🤖 小幫手事件錯誤：", err?.body || err?.response?.data || err);
-          if (byUser.has(event?.source?.userId)) {
+          if (byUser.has(event?.source?.userId) || staff.some((s) => s.lineUserId === event?.source?.userId)) {
             await bot.safePush(event.source.userId, "⚠️ 小幫手處理時發生錯誤，請稍後再試一次。");
           }
         }
@@ -116,7 +134,8 @@ function registerAssistantBot(app) {
   );
 }
 
-function createBot({ client, blobClient, calendars = [], askable, byUser }) {
+function createBot({ client, blobClient, calendars = [], askable, byUser, staff = [] }) {
+  const staffById = new Map(staff.map((s) => [s.lineUserId, s]));
   const knownKeys = new Set(); // 已建立詢問紀錄的事件鍵（省 Notion 查詢）
   const focus = new Map(); // userId → 律師正在回覆的詢問紀錄 id
   const pendingText = new Map(); // userId → 等律師選場次時暫存的文字
@@ -178,6 +197,9 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
       },
     };
   }
+
+  const letters = createLetterFlow({ client, blobClient, reply, safePush, calendars, store, ai, dropbox });
+  const lettersReady = () => store.isConfigured() && !!process.env.ANTHROPIC_API_KEY;
 
   // ── 排程：讀行事曆 → 該問的就問 ────────────────────
   async function poll() {
@@ -328,6 +350,8 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
     if (event.source?.type !== "user") return;
 
     const cal = byUser.get(userId);
+    const staffMember = staffById.get(userId);
+    if (!cal && staffMember) return handleStaffEvent(event);
     if (!cal) {
       console.warn(`⛔ 小幫手收到非設定名單的訊息，userId=${userId}`);
       // 設定階段（還沒有任何律師登記）：回覆 userId，方便填進 ASSISTANT_CALENDARS
@@ -337,12 +361,20 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
       return;
     }
 
-    if (event.type === "postback") return handlePostback(event, cal);
+    if (event.type === "postback") {
+      if (await letters.handlePostback(event, new URLSearchParams(event.postback.data))) return;
+      return handlePostback(event, cal);
+    }
     if (event.type !== "message") return;
 
     const msg = event.message;
+    if (letters.accepts(msg)) {
+      if (!lettersReady()) return reply(event, text("法院函文辨識需要先設定好 Notion 資料庫與 AI 金鑰。"));
+      return letters.receiveFile(event);
+    }
     if (msg.type === "text") {
       const t = msg.text.trim();
+      if (await letters.handleText(event, t)) return;
       if (/^(小幫手)?狀態$/.test(t)) return replyStatus(event, cal);
       if (/^晨報$/.test(t)) {
         if (!calendar.isConfigured() || !store.isConfigured()) {
@@ -371,6 +403,22 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
     }
 
     return reply(event, text("開庭回報請用文字或語音。圖片、檔案請放案件的 Dropbox 資料夾。"));
+  }
+
+  // 助理：只能用法院函文功能
+  async function handleStaffEvent(event) {
+    if (event.type === "postback") {
+      await letters.handlePostback(event, new URLSearchParams(event.postback.data));
+      return;
+    }
+    if (event.type !== "message") return;
+    const msg = event.message;
+    if (letters.accepts(msg)) {
+      if (!lettersReady()) return reply(event, text("法院函文辨識還沒設定好，請通知律師。"));
+      return letters.receiveFile(event);
+    }
+    if (msg.type === "text" && (await letters.handleText(event, msg.text))) return;
+    return reply(event, text("泓品小幫手目前只處理法院函文：請直接傳函文的 PDF 或照片（多頁接著傳）。"));
   }
 
   // 找出律師這則回覆要算在哪一場
@@ -708,7 +756,7 @@ function createBot({ client, blobClient, calendars = [], askable, byUser }) {
     };
   }
 
-  return { handleEvent, poll, safePush, buildDraftFlex, sendBriefing };
+  return { handleEvent, poll, safePush, buildDraftFlex, sendBriefing, letters };
 }
 
 async function collectStream(stream) {
