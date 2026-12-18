@@ -144,6 +144,7 @@ function readCase(page) {
     name: plain(p["Name"]),
     caseNo: plain(p["法院案號"]),
     status: p["狀態"]?.status?.name || null,
+    nextHearing: p["下次開庭"]?.date?.start || null,
   };
 }
 
@@ -263,6 +264,81 @@ async function createHearingRecord({ title, caseId, dateISO, notionUserId, draft
   });
 }
 
+// ── 晨報用 ───────────────────────────────────────────
+// 律師進度屬於「完成」群組的選項（律師已結案、可出狀）不算待辦
+const DONE_PROGRESS = ["律師已結案", "可出狀"];
+
+function readAction(page) {
+  const p = page.properties;
+  return {
+    id: page.id,
+    url: page.url,
+    title: plain(p["名稱"]),
+    due: p["截止日期"]?.date?.start || null,
+    progress: p["律師進度"]?.status?.name || null,
+    type: p["類型"]?.select?.name || null,
+    caseIds: (p["案件"]?.relation || []).map((r) => r.id),
+    people: (p["負責人"]?.people || []).map((u) => u.name).filter(Boolean),
+  };
+}
+
+async function queryAll(params, max = 300) {
+  const out = [];
+  let cursor;
+  do {
+    const res = await notion.databases.query({ ...params, start_cursor: cursor, page_size: 100 });
+    out.push(...res.results);
+    cursor = res.has_more ? res.next_cursor : undefined;
+  } while (cursor && out.length < max);
+  return out;
+}
+
+// 截止日期在 untilISO（含）以前、律師還沒做完的行動
+async function listDueActions(untilISO) {
+  const pages = await queryAll({
+    database_id: ACTION_DB(),
+    filter: {
+      and: [
+        { property: "截止日期", date: { on_or_before: untilISO } },
+        ...DONE_PROGRESS.map((name) => ({ property: "律師進度", status: { does_not_equal: name } })),
+      ],
+    },
+    sorts: [{ property: "截止日期", direction: "ascending" }],
+  });
+  return pages.map(readAction);
+}
+
+// 某案件最近一筆開庭記錄
+async function findLastHearingRecord(caseId) {
+  const res = await notion.databases.query({
+    database_id: ACTION_DB(),
+    filter: {
+      and: [
+        { property: "類型", select: { equals: "開庭記錄" } },
+        { property: "案件", relation: { contains: caseId } },
+      ],
+    },
+    sorts: [{ property: "紀錄日期", direction: "descending" }],
+    page_size: 1,
+  });
+  return res.results[0] ? readAction(res.results[0]) : null;
+}
+
+// 進行中、「下次開庭」落在 [fromISO, toISO] 的案件
+async function listCasesWithNextHearing(fromISO, toISO) {
+  const pages = await queryAll({
+    database_id: CASE_DB(),
+    filter: {
+      and: [
+        { property: "狀態", status: { equals: "進行中" } },
+        { property: "下次開庭", date: { on_or_after: fromISO } },
+        { property: "下次開庭", date: { on_or_before: toISO } },
+      ],
+    },
+  });
+  return pages.map(readCase);
+}
+
 function isConfigured() {
   return !!(process.env.NOTION_TOKEN && LOG_DB() && CASE_DB() && ACTION_DB());
 }
@@ -282,5 +358,8 @@ module.exports = {
   updateCaseNextHearing,
   fillCaseNoIfEmpty,
   createHearingRecord,
+  listDueActions,
+  findLastHearingRecord,
+  listCasesWithNextHearing,
   isConfigured,
 };

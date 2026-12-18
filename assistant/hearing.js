@@ -221,7 +221,60 @@ function inPollWindow(now, cfg = pollConfig()) {
   return isPollSlot(now, cfg);
 }
 
+// ── 晨報排程：預設週一到週五 07:30 ──────────────────────
+function parseHM(str, fallback = { h: 7, mi: 30 }) {
+  const m = String(str || "").match(/^\s*(\d{1,2}):(\d{2})\s*$/);
+  return m ? { h: Number(m[1]), mi: Number(m[2]) } : fallback;
+}
+
+function briefingConfig(env = process.env) {
+  return {
+    time: parseHM(env.ASSISTANT_BRIEFING_TIME),
+    days: parseRange(env.ASSISTANT_BRIEFING_DAYS, [1, 5]),
+  };
+}
+
+// 下一次發晨報的時間（嚴格晚於 now）
+function nextBriefingTime(now, cfg = briefingConfig()) {
+  const p = tpeParts(now);
+  let t = tpeDate(p.y, p.mo, p.d, cfg.time.h, cfg.time.mi);
+  if (t.getTime() <= now.getTime()) t = new Date(t.getTime() + 24 * 60 * 60 * 1000);
+  for (let i = 0; i < 8; i++) {
+    const wd = tpeWeekday(t);
+    if (wd >= cfg.days[0] && wd <= cfg.days[1]) return t;
+    t = new Date(t.getTime() + 24 * 60 * 60 * 1000);
+  }
+  return t;
+}
+
+// 台北時間當天 00:00
+function tpeStartOfDay(date) {
+  const p = tpeParts(date);
+  return tpeDate(p.y, p.mo, p.d, 0, 0);
+}
+
+const WEEKDAY_ZH = ["", "一", "二", "三", "四", "五", "六", "日"];
+function fmtDay(date) {
+  const p = tpeParts(date);
+  return `${p.mo}/${p.d}（${WEEKDAY_ZH[tpeWeekday(date)]}）`;
+}
+
+// 明確是開庭、但標題沒有案號的事件（晨報提醒補案號用）。用比較嚴格的字，避免「準備書狀」被當成庭
+const STRONG_TYPES = ["言詞辯論", "準備程序", "開庭", "調解", "移調", "審理", "宣判", "訊問", "偵查庭", "調查庭", "準備庭"];
+function looksLikeHearingWithoutCaseNo(event) {
+  const title = (event.summary || "").trim();
+  if (event.status === "cancelled" || shouldSkipTitle(title)) return false;
+  if (!event.start?.dateTime) return false;
+  return !parseCaseNo(title) && STRONG_TYPES.some((w) => title.includes(w));
+}
+
 module.exports = {
+  nextBriefingTime,
+  briefingConfig,
+  tpeStartOfDay,
+  tpeWeekday,
+  fmtDay,
+  looksLikeHearingWithoutCaseNo,
   nextPollTime,
   inPollWindow,
   pollConfig,

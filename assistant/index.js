@@ -6,6 +6,8 @@
 //   3. 開庭結束 1 小時後私訊負責律師四個問題（20:00 後結束的庭，隔天 08:30 再問）
 //   4. 律師用文字或語音回覆 → AI 整理成四段 → 律師按「寫入 Notion」才寫進案件行動總表
 //   5. 每場庭的狀態都記在 Notion「小幫手詢問紀錄」，重啟不會重複問
+//   6. （階段 2）每日晨報：ASSISTANT_CALENDARS 裡設 "briefing": true 的律師，週一到週五 07:30 收到；
+//      沒設的話不會自動發，但律師傳「晨報」可以隨時手動看
 //
 // 環境變數（缺任一必要項目則模組不啟動，不影響其他 bot）：見 SETUP-ASSISTANT.md
 const line = require("@line/bot-sdk");
@@ -13,6 +15,7 @@ const calendar = require("./calendar");
 const store = require("./store");
 const ai = require("./ai");
 const h = require("./hearing");
+const { buildBriefing, packMessages } = require("./briefing");
 
 // 往回看 4 天：週五傍晚的庭要到週一早上才問，中間隔了週末
 const LOOKBACK_MS = 4 * 24 * 60 * 60 * 1000;
@@ -86,12 +89,28 @@ function registerAssistantBot(app) {
   };
   if (h.inPollWindow(new Date(), cfg)) setTimeout(() => bot.poll().catch(() => {}), 30 * 1000);
   scheduleNext();
+  // 晨報：有律師設 "briefing": true 才排程
+  const briefingTo = askable.filter((c) => c.briefing === true);
+  if (briefingTo.length) {
+    const bcfg = h.briefingConfig();
+    const scheduleBriefing = () => {
+      const at = h.nextBriefingTime(new Date(), bcfg);
+      setTimeout(() => {
+        bot.sendBriefing(briefingTo).catch(() => {}).finally(scheduleBriefing);
+      }, at.getTime() - Date.now());
+      console.log(`☀️ 下次晨報：${h.fmtTpe(at)}`);
+    };
+    scheduleBriefing();
+  } else {
+    console.log("☀️ 晨報未排程（沒有律師設 \"briefing\": true），可傳「晨報」手動查看");
+  }
+
   console.log(
     `🤖 泓品小幫手已啟用：週${cfg.days[0]}～週${cfg.days[1]} ${cfg.hours[0]}:30～${cfg.hours[1]}:30 每小時檢查 ${askable.map((c) => c.name).join("、")}`
   );
 }
 
-function createBot({ client, blobClient, askable, byUser }) {
+function createBot({ client, blobClient, calendars = [], askable, byUser }) {
   const knownKeys = new Set(); // 已建立詢問紀錄的事件鍵（省 Notion 查詢）
   const focus = new Map(); // userId → 律師正在回覆的詢問紀錄 id
   const pendingText = new Map(); // userId → 等律師選場次時暫存的文字
@@ -282,6 +301,13 @@ function createBot({ client, blobClient, askable, byUser }) {
     if (msg.type === "text") {
       const t = msg.text.trim();
       if (/^(小幫手)?狀態$/.test(t)) return replyStatus(event, cal);
+      if (/^晨報$/.test(t)) {
+        if (!calendar.isConfigured() || !store.isConfigured()) {
+          return reply(event, text("晨報需要先設定好 Google 行事曆與 Notion 資料庫。"));
+        }
+        const msgs = packMessages(await makeBriefing());
+        return reply(event, msgs.map((m) => text(m)));
+      }
       if (/^檢查(行事曆)?$/.test(t)) {
         const r = await poll().catch(() => null);
         return reply(event, text(r ? (r.skipped ? "正在檢查中，稍後再試。" : `檢查完畢，新增 ${r.asked} 場詢問。`) : "⚠️ 檢查失敗，請看 Railway log。"));
@@ -483,6 +509,31 @@ function createBot({ client, blobClient, askable, byUser }) {
     );
   }
 
+  // ── 晨報 ──────────────────────────────────────────
+  function makeBriefing() {
+    const lawyers = [...new Set(calendars.map((c) => c.lawyer))];
+    return buildBriefing({ now: new Date(), calendars, lawyers, deps: { calendar, store } });
+  }
+
+  async function sendBriefing(recipients) {
+    let msgs;
+    try {
+      msgs = packMessages(await makeBriefing());
+    } catch (err) {
+      console.error("☀️ 晨報產生失敗：", err?.body || err?.response?.data || err);
+      for (const r of recipients) await safePush(r.lineUserId, "⚠️ 今天的晨報產生失敗，請看 Railway log。可以稍後傳「晨報」再試一次。");
+      throw err;
+    }
+    for (const r of recipients) {
+      try {
+        await client.pushMessage({ to: r.lineUserId, messages: msgs.map((m) => text(m)) });
+      } catch (err) {
+        console.error(`☀️ 晨報推播失敗（${r.lawyer}）：`, err?.body || err?.message);
+      }
+    }
+    console.log(`☀️ 已發送晨報給 ${recipients.map((r) => r.lawyer).join("、")}`);
+  }
+
   // ── 狀態 ──────────────────────────────────────────
   async function replyStatus(event, cal) {
     const since = h.tpeISODate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
@@ -568,7 +619,7 @@ function createBot({ client, blobClient, askable, byUser }) {
     };
   }
 
-  return { handleEvent, poll, safePush, buildDraftFlex };
+  return { handleEvent, poll, safePush, buildDraftFlex, sendBriefing };
 }
 
 async function collectStream(stream) {
