@@ -34,7 +34,7 @@ const unsortedFolder = (env = process.env) =>
 // Dropbox 網頁連結（要登入事務所帳號才看得到；刻意不建公開分享連結）
 const dropboxWebLink = (path) => `https://www.dropbox.com/home${encodeURI(path)}`;
 
-function createLetterFlow({ client, blobClient, reply, safePush, calendars = [], store, ai, dropbox, env = process.env }) {
+function createLetterFlow({ client, blobClient, reply, safePush, calendars = [], store, ai, dropbox, env = process.env, now = () => new Date() }) {
   const buffers = new Map(); // userId → { files, bytes, timer, receiptISO }
   const pending = new Map(); // token → { kind, userId, ctx, at }
   const awaitingKeyword = new Map(); // userId → token
@@ -223,31 +223,9 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
     const extraMsgs = [];
     let actionLine = "不需行動";
     if (rules.needsAction(letter)) {
-      const since = letter.issue_date || h.tpeISODate(new Date(Date.parse(receiptISO) - 30 * 86400000));
-      const existing = await store.listActionsSince(caseInfo.id, since);
-      const dup = existing.length ? await ai.matchExistingAction(letter, existing) : { verdict: "none" };
-      const hit = existing.find((a) => a.id === dup.action_id);
-      if (dup.verdict === "same" && hit) {
-        actionLine = `已有對應行動「${hit.title}」 ${hit.url}`;
-      } else if (dup.verdict === "unsure") {
-        const token = newToken({ kind: "dedupe", userId: ctx.userId, ctx: { ...ctx, caseInfo, receipt } });
-        actionLine = `需要你確認（${dup.reason}${hit ? `；可能是「${hit.title}」 ${hit.url}` : ""}）`;
-        if (!dryRun) {
-          extraMsgs.push(
-            text(
-              `這份函文要不要新增行動？${hit ? `\n可能重複：「${hit.title}」\n${hit.url}` : ""}`,
-              qr([
-                { label: "新增行動", data: `a=lnew&t=${token}` },
-                { label: "不用新增", data: `a=lskip&t=${token}` },
-              ])
-            )
-          );
-        }
-      } else {
-        const made = await createAction({ ...ctx, caseInfo, receipt }, dryRun);
-        actionLine = made.line;
-        extraMsgs.push(...made.msgs);
-      }
+      const r = await decideAction({ ...ctx, caseInfo, receipt }, dryRun);
+      actionLine = r.line;
+      extraMsgs.push(...r.msgs);
     }
 
     // 4-4 開庭通知：提醒確認行事曆與下次開庭
@@ -281,9 +259,9 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
       const items = rules.actionItems(letter);
       const { progress, certain } = rules.progressFor(plan.caseInfo.lawyers, calendars);
       lines.push(
-        `行動：${rules.actionTitle(letter, plan.caseInfo.name)}`,
+        `行動（若新建）：${rules.actionTitle(letter)}`,
         `　截止日期：${rules.earliestDeadline(items) || "（留空）"}`,
-        `　律師進度：${progress}${certain ? "" : "（看不出負責律師，會問你）"}`,
+        `　律師進度：${progress}${certain ? "" : "（判斷不出主責律師，會問你）"}`,
         `　負責人：${(plan.caseInfo.lawyers || []).map((u) => u.name).join("、") || "（主案件沒填）"}`
       );
     }
@@ -291,14 +269,83 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
     return lines.join("\n");
   }
 
+  // 行動頁通用規則（2026-12-19，小幫手／工作追蹤／建檔排程共用）
+  //   查重 → 已有：只在「行動重點」追加；拿不準：不建、待確認；期限已過且沒有行動：不建、待確認；否則新建
+  async function decideAction(ctx, dryRun) {
+    const { letter, caseInfo, receiptISO } = ctx;
+    const trigger = letter.issue_date || receiptISO;
+    const { A, B } = await store.listDedupeCandidates(caseInfo.id, trigger);
+    const all = [...A, ...B];
+    const dup = all.length ? await ai.matchExistingAction(letter, all) : { verdict: "none" };
+    const decision = rules.decideDedupe({ A, B, dup });
+
+    if (decision.kind === "append") return appendExisting(ctx, decision.hit, dryRun);
+
+    if (decision.kind === "pending") {
+      const hit = decision.hit;
+      const line = `待確認：${decision.reason}${hit ? `（可能是「${hit.title}」 ${hit.url}）` : ""}，沒有新建`;
+      if (dryRun) return { line, msgs: [] };
+      const token = newToken({ kind: "dedupe", userId: ctx.userId, ctx });
+      return {
+        line,
+        msgs: [
+          text(`這份函文要不要新建行動？${hit ? `\n可能已有：「${hit.title}」\n${hit.url}` : ""}`, qr([
+            { label: "新建行動", data: `a=lnew&t=${token}` },
+            { label: "不用新建", data: `a=lskip&t=${token}` },
+          ])),
+        ],
+      };
+    }
+
+    // 期限已過且沒有行動：不建，問（通用規則第 5 點）
+    const due = rules.earliestDeadline(rules.actionItems(letter));
+    const today = h.tpeISODate(now());
+    if (rules.isPast(due, today)) {
+      const line = `待確認：期限 ${due} 已經過了，而且沒有對應的行動，沒有新建`;
+      if (dryRun) return { line, msgs: [] };
+      const token = newToken({ kind: "overdue", userId: ctx.userId, ctx });
+      return {
+        line,
+        msgs: [text(`⚠️ 這份函文的期限 ${due} 已經過了，案件裡也沒有對應的行動。要新建嗎？`, qr([
+          { label: "仍要新建", data: `a=lnew&t=${token}` },
+          { label: "不用新建", data: `a=lskip&t=${token}` },
+        ]))],
+      };
+    }
+    return createAction(ctx, dryRun);
+  }
+
+  async function appendExisting(ctx, hit, dryRun) {
+    const { letter } = ctx;
+    const items = rules.actionItems(letter);
+    const lines = rules.appendLines(letter, items);
+    const due = rules.earliestDeadline(items);
+    const earlier = due && hit.due && due < hit.due.slice(0, 10);
+    if (dryRun) {
+      return { line: `預計追加到既有行動「${hit.title}」的行動重點${earlier ? `（新期限 ${due} 比原截止日 ${hit.due.slice(0, 10)} 早，會問你要不要改）` : ""}`, msgs: [] };
+    }
+    const r = await store.appendToKeyPoints(hit.id, lines);
+    if (r.status === "no-callout") {
+      return { line: `待確認：既有行動「${hit.title}」沒有「行動重點」區塊，沒有追加 ${hit.url}`, msgs: [] };
+    }
+    const msgs = [];
+    if (earlier) {
+      msgs.push(text(`「${hit.title}」原截止日 ${hit.due.slice(0, 10)}，這份函文的期限 ${due} 比較早。欄位沒有改，要改嗎？`, qr([
+        { label: `改成 ${due}`, data: `a=ldue&p=${hit.id}&d=${due}` },
+        { label: "不用改", data: "a=lnoop" },
+      ])));
+    }
+    return { line: `追加到既有行動「${hit.title}」${r.verified ? "" : "（未能確認寫入，請到 Notion 看一下）"} ${hit.url}`, msgs };
+  }
+
   async function createAction(ctx, dryRun) {
     const { letter, caseInfo, receipt } = ctx;
     const items = rules.actionItems(letter);
-    const title = rules.actionTitle(letter, caseInfo.name);
+    const title = rules.actionTitle(letter);
     const due = rules.earliestDeadline(items);
     const computed = items.some((r) => r.deadline?.basis === "computed");
     const { progress, certain } = rules.progressFor(caseInfo.lawyers, calendars);
-    if (dryRun) return { line: `預計新增「${title}」`, msgs: [] };
+    if (dryRun) return { line: `預計新建「${title}」`, msgs: [] };
 
     const page = await store.createLetterAction({
       title,
@@ -316,7 +363,7 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
     if (!certain) {
       msgs.push(
         text(
-          `「${title}」的負責律師看不出來（主案件負責律師：${(caseInfo.lawyers || []).map((u) => u.name).join("、") || "沒填"}），律師進度先設「律師未開始」。要交給誰？`,
+          `「${title}」的主責律師判斷不出來（主案件負責律師：${(caseInfo.lawyers || []).map((u) => u.name).join("、") || "沒填"}），律師進度先設「律師未開始」。要交給誰？`,
           qr([
             { label: "郭律處理中", data: `a=lprog&p=${page.id}&v=g` },
             { label: "濬煬處理中", data: `a=lprog&p=${page.id}&v=w` },
@@ -324,7 +371,7 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
         )
       );
     }
-    return { line: `已新增 ${page.url}`, msgs };
+    return { line: `新建「${title}」${page.verified === false ? "（未能確認寫入，請到 Notion 看一下）" : ""} ${page.url}`, msgs };
   }
 
   // ── 5. 按鈕 ────────────────────────────────────────
@@ -340,6 +387,18 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
       if (!v || !params.get("p")) return true;
       await store.updateActionProgress(params.get("p"), v);
       await reply(event, text(`已把律師進度改成「${v}」。`));
+      return true;
+    }
+
+    if (a === "ldue") {
+      const d = params.get("d");
+      if (!params.get("p") || !/^\d{4}-\d{2}-\d{2}$/.test(d || "")) return true;
+      await store.updateActionDue(params.get("p"), d);
+      await reply(event, text(`已把截止日期改成 ${d}。`));
+      return true;
+    }
+    if (a === "lnoop") {
+      await reply(event, text("好，不改。"));
       return true;
     }
 
@@ -366,7 +425,7 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
       const made = await createAction(p.ctx, isDryRun(env));
       await reply(event, [text(`行動：${made.line}`), ...made.msgs]);
     } else if (a === "lskip") {
-      await reply(event, text("好，不新增行動（收文記錄已建）。"));
+      await reply(event, text("好，不新建行動（收文記錄已建）。"));
     }
     return true;
   }

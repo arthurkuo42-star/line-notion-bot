@@ -212,13 +212,13 @@ const DEDUPE_SCHEMA = {
 async function matchExistingAction(letter, actions) {
   const reqs = (letter.requirements || []).map((r) => `- [${r.category}] ${r.item}`).join("\n");
   const list = actions
-    .map((a) => `- id=${a.id}｜${a.title}｜律師進度：${a.progress || "（空）"}｜截止：${a.due || "（空）"}｜建立：${a.created || ""}`)
+    .map((a) => `- id=${a.id}｜${a.title}｜類型：${a.type || ""}｜律師進度：${a.progress || "（空）"}｜截止：${a.due || "（空）"}｜建立：${a.created || ""}`)
     .join("\n");
   const prompt = `法院函文要求我方做以下事項：
 ${reqs}
 （發文日 ${letter.issue_date || "未辨識"}，函文類型：${letter.letter_type}）
 
-同一個案件裡，發文日之後建立的行動如下（含已完成的）：
+同一個案件裡的行動／研究頁如下（發文日當天或之後建立的，含已完成；以及更早建立但還沒完成的）：
 ${list}
 
 請判斷其中有沒有一筆就是「處理這份函文要求」的行動。

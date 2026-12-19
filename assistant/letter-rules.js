@@ -5,7 +5,8 @@ const { parseCaseNo } = require("./hearing");
 
 // 需要新增「行動」的要求類型；其他（純通知、開庭通知）只建收文記錄
 const ACTION_CATEGORIES = ["補正", "陳報", "提出書狀", "繳費"];
-const TITLE_VERB = { 補正: "補正", 陳報: "陳報", 提出書狀: "提出", 繳費: "繳納" };
+// 行動頁通用規則（2026-12-19）：名稱固定「要出狀／要補正／要陳報／要繳費」
+const ACTION_NAME = { 提出書狀: "要出狀", 補正: "要補正", 陳報: "要陳報", 繳費: "要繳費" };
 
 // 內部截止日比推算出的法定末日提前幾天（預設 2 天，可用 ASSISTANT_LETTER_BUFFER_DAYS 調）
 function bufferDays(env = process.env) {
@@ -77,15 +78,35 @@ function receiptTitle(letter, caseShortName) {
   return `${compactDate(letter.issue_date)}-${caseShortName || "未連結案件"}-${letter.letter_type || "其他"}`;
 }
 
-// 行動：{案件簡稱}-補正{事項}／-陳報{事項}…（以第一項要行動的類型為準）
-function actionTitle(letter, caseShortName) {
+// 行動名稱：以第一項要行動的類型為準（通用規則第 6 點）
+function actionTitle(letter) {
   const items = actionItems(letter);
-  const verb = TITLE_VERB[items[0]?.category] || "處理";
-  const subject = String(letter.action_subject || items[0]?.item || "法院要求事項")
-    .replace(/^(補正|陳報|提出|繳納|繳費)/, "")
-    .slice(0, 30);
-  return `${caseShortName || "未連結案件"}-${verb}${subject}`;
+  return ACTION_NAME[items[0]?.category] || "要出狀";
 }
+
+// 追加到既有行動「行動重點」的文字：要求、依據（函文字號與日期）、期限
+function appendLines(letter, items) {
+  const basis = [letter.document_no || "法院函文", letter.issue_date].filter(Boolean).join(" ");
+  return items.map((r) => {
+    const due = r.deadline?.date ? `截止 ${r.deadline.date}${r.deadline.basis === "computed" ? "（推算，請核對送達日）" : ""}` : r.deadline_text || "未載期限";
+    return `${r.item}｜依據：${basis}｜期限：${due}`;
+  });
+}
+
+// 查重決策（通用規則第 3、4 點）
+//   A：觸發日（發文日）當天或之後建立的行動／研究（含已完成）
+//   B：之前建立、尚未完成的行動／研究
+//   AI 判定 same 且對得到 → 追加；unsure → 待確認；none 但 A 有頁 → 待確認（規則視為已有，但看不出是哪一件）；都沒有 → 新建
+function decideDedupe({ A = [], B = [], dup = { verdict: "none" } }) {
+  const all = [...A, ...B];
+  const hit = all.find((x) => x.id === dup.action_id) || null;
+  if (dup.verdict === "same" && hit) return { kind: "append", hit };
+  if (dup.verdict === "unsure") return { kind: "pending", hit, reason: dup.reason || "看不出是不是同一件事" };
+  if (A.length) return { kind: "pending", hit: A[0], reason: "發文日後已經有行動或研究頁，但看不出是不是同一件事" };
+  return { kind: "create" };
+}
+
+const isPast = (dueISO, todayISO) => !!dueISO && dueISO < todayISO;
 
 // 歸檔檔名：{案號}-{發文日YYYYMMDD}{當事人}法院函文.pdf
 function archiveFileName(letter) {
@@ -180,6 +201,9 @@ module.exports = {
   needsAction,
   receiptTitle,
   actionTitle,
+  appendLines,
+  decideDedupe,
+  isPast,
   archiveFileName,
   normalizeDropboxFolder,
   caseDropboxRoot,

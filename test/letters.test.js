@@ -68,17 +68,18 @@ const sampleLetter = {
 
 test("收文記錄、行動、歸檔檔名", () => {
   assert.equal(rules.receiptTitle(sampleLetter, "115C001 王小明"), "20261210-115C001 王小明-補正通知");
-  assert.equal(rules.actionTitle(sampleLetter, "115C001 王小明"), "115C001 王小明-補正委任狀");
+  assert.equal(rules.actionTitle(sampleLetter), "要補正");
   assert.equal(rules.archiveFileName(sampleLetter), "115訴4768-20261210王小明法院函文.pdf");
   assert.equal(rules.receiptTitle({ ...sampleLetter, issue_date: null }, "X"), "日期未辨識-X-補正通知");
   assert.equal(rules.archiveFileName({ ...sampleLetter, case_no: null, parties: ["a/b"] }), "案號未辨識-20261210a_b法院函文.pdf");
 });
 
-test("陳報與繳費的行動名稱", () => {
+test("行動名稱固定「要出狀／要補正／要陳報／要繳費」", () => {
   const l = { ...sampleLetter, requirements: [{ item: "陳報被告最新住址", category: "陳報" }], action_subject: "陳報住址" };
-  assert.equal(rules.actionTitle(l, "A案"), "A案-陳報住址");
+  assert.equal(rules.actionTitle(l), "要陳報");
   const f = { ...sampleLetter, requirements: [{ item: "繳納裁判費", category: "繳費" }], action_subject: "裁判費" };
-  assert.equal(rules.actionTitle(f, "A案"), "A案-繳納裁判費");
+  assert.equal(rules.actionTitle(f), "要繳費");
+  assert.equal(rules.actionTitle({ requirements: [{ item: "提出答辯狀", category: "提出書狀" }] }), "要出狀");
 });
 
 test("只有補正／陳報／提出書狀／繳費才要行動", () => {
@@ -125,10 +126,10 @@ test("照片＋PDF 合併成一份 PDF", async () => {
 });
 
 // ── 完整流程 ─────────────────────────────────────────
-function setup({ letter = sampleLetter, cases = [{ id: "case1", name: "115C001 王小明", caseNo: "", dropboxPath: "01民事案件/115/115C001-王小明", lawyers: [{ id: "u-kuo", name: "郭" }] }], existing = [], dedupe = { verdict: "none" }, env = {} } = {}) {
+function setup({ letter = sampleLetter, cases = [{ id: "case1", name: "115C001 王小明", caseNo: "", dropboxPath: "01民事案件/115/115C001-王小明", lawyers: [{ id: "u-kuo", name: "郭" }] }], cands = { A: [], B: [] }, dedupe = { verdict: "none" }, env = {}, today = "2026-12-14T12:00:00+08:00" } = {}) {
   const pushes = [];
   const replies = [];
-  const calls = { receipts: [], actions: [], uploads: [], progress: [], nextHearing: [], caseNoFill: [] };
+  const calls = { receipts: [], actions: [], uploads: [], progress: [], nextHearing: [], caseNoFill: [], appends: [], dues: [] };
   const client = { pushMessage: async ({ to, messages }) => pushes.push({ to, messages }) };
   const blobClient = { getMessageContent: async () => Readable.from([IMG]) };
   const reply = async (event, messages) => replies.push([].concat(messages));
@@ -139,9 +140,11 @@ function setup({ letter = sampleLetter, cases = [{ id: "case1", name: "115C001 �
     findCasesByClientNames: async () => [],
     getCase: async (id) => cases.find((c) => c.id === id) || { id, name: "選的案件", lawyers: [] },
     fillCaseNoIfEmpty: async (id, no) => calls.caseNoFill.push([id, no]),
-    listActionsSince: async () => existing,
+    listDedupeCandidates: async () => cands,
+    appendToKeyPoints: async (id, lines) => (calls.appends.push({ id, lines }), { status: "appended", verified: true }),
+    updateActionDue: async (id, d) => calls.dues.push([id, d]),
     createReceiptRecord: async (r) => (calls.receipts.push(r), { id: "rcpt1", url: "https://notion.so/rcpt1" }),
-    createLetterAction: async (r) => (calls.actions.push(r), { id: "act1", url: "https://notion.so/act1" }),
+    createLetterAction: async (r) => (calls.actions.push(r), { id: "act1", url: "https://notion.so/act1", verified: true }),
     updateActionProgress: async (...a) => calls.progress.push(a),
     updateCaseNextHearing: async (...a) => calls.nextHearing.push(a),
   };
@@ -149,7 +152,7 @@ function setup({ letter = sampleLetter, cases = [{ id: "case1", name: "115C001 �
   const dropbox = { uploadFile: async (path, buf) => (calls.uploads.push({ path, size: buf.length }), { path_display: path }) };
   const calendars = [{ lawyer: "郭律師", notionUserId: "u-kuo", lineUserId: "Ukuo", letters: true }];
   const flow = createLetterFlow({
-    client, blobClient, reply, safePush, calendars, store, ai, dropbox,
+    client, blobClient, reply, safePush, calendars, store, ai, dropbox, now: () => new Date(today),
     env: { ASSISTANT_LETTER_DRYRUN: "0", DROPBOX_APP_KEY: "k", DROPBOX_APP_SECRET: "s", DROPBOX_REFRESH_TOKEN: "r", ...env },
   });
   return { flow, pushes, replies, calls };
@@ -184,14 +187,14 @@ test("補正函文：比對到一件 → 歸檔、收文記錄、新增行動", 
   assert.equal(ctx.calls.receipts[0].title, "20261210-115C001 王小明-補正通知");
   assert.equal(ctx.calls.receipts[0].receiptISO, "2026-12-14");
   const a = ctx.calls.actions[0];
-  assert.equal(a.title, "115C001 王小明-補正委任狀");
+  assert.equal(a.title, "要補正");
   assert.equal(a.dueISO, "2026-12-18"); // 12/14 + 7 = 12/21 → 提前 2 天 12/19（六）→ 12/18（五）
   assert.equal(a.progress, "郭律處理中");
   assert.equal(a.computed, true);
   assert.deepEqual(a.ownerIds, ["u-kuo"]);
   assert.deepEqual(ctx.calls.caseNoFill[0], ["case1", "115訴4768"]);
   const out = allText(ctx.pushes);
-  assert.match(out, /已新增 https:\/\/notion.so\/act1/);
+  assert.match(out, /新建「要補正」 https:\/\/notion.so\/act1/);
   assert.match(out, /以 LINE 收文日推算/);
   assert.match(out, /未辨識欄位：承辦書記官/);
 });
@@ -205,29 +208,63 @@ test("測試模式：完全不寫入，只回覆預計內容", async (t) => {
   assert.equal(ctx.calls.caseNoFill.length, 0);
   const out = allText(ctx.pushes);
   assert.match(out, /測試模式/);
-  assert.match(out, /預計新增「115C001 王小明-補正委任狀」/);
+  assert.match(out, /預計新建「要補正」/);
   assert.match(out, /截止日期：2026-12-18/);
 });
 
-test("已有對應行動 → 不新增", async (t) => {
-  const ctx = setup({ existing: [{ id: "old1", title: "補正委任狀", url: "https://notion.so/old1" }], dedupe: { verdict: "same", action_id: "old1", reason: "同一件" } });
+test("已有對應行動 → 不新建，只在行動重點追加要求、依據、期限", async (t) => {
+  const ctx = setup({ cands: { A: [{ id: "old1", title: "要補正", url: "https://notion.so/old1", due: "2026-12-30" }], B: [] }, dedupe: { verdict: "same", action_id: "old1", reason: "同一件" } });
   await sendAndProcess(t, ctx, [fileEvent()]);
   assert.equal(ctx.calls.actions.length, 0);
   assert.equal(ctx.calls.receipts.length, 1);
-  assert.match(allText(ctx.pushes), /已有對應行動「補正委任狀」/);
+  assert.equal(ctx.calls.appends[0].id, "old1");
+  assert.match(ctx.calls.appends[0].lines[0], /^補正委任狀正本｜依據：北院.+ 2026-12-10｜期限：截止 2026-12-18（推算，請核對送達日）$/);
+  const out = allText(ctx.pushes);
+  assert.match(out, /追加到既有行動「要補正」/);
+  // 新期限 12/18 比原截止日 12/30 早 → 欄位不改，問
+  assert.match(out, /欄位沒有改，要改嗎/);
+  assert.equal(ctx.calls.dues.length, 0);
+  const btn = ctx.pushes.flatMap((p) => p.messages).find((m) => m.quickReply).quickReply.items[0].action;
+  await ctx.flow.handlePostback({ source: { userId: "Ukuo" } }, new URLSearchParams(btn.data));
+  assert.deepEqual(ctx.calls.dues[0], ["old1", "2026-12-18"]);
 });
 
-test("不確定是否重複 → 問；按「新增行動」才建", async (t) => {
-  const ctx = setup({ existing: [{ id: "old1", title: "陳報", url: "u" }], dedupe: { verdict: "unsure", action_id: "old1", reason: "事項不同" } });
+test("不確定是否同一件 → 不建、待確認；按「新建行動」才建", async (t) => {
+  const ctx = setup({ cands: { A: [], B: [{ id: "old1", title: "要陳報", url: "u" }] }, dedupe: { verdict: "unsure", action_id: "old1", reason: "事項不同" } });
   await sendAndProcess(t, ctx, [fileEvent()]);
   assert.equal(ctx.calls.actions.length, 0);
+  assert.match(allText(ctx.pushes), /待確認：事項不同/);
   const msg = ctx.pushes.flatMap((p) => p.messages).find((m) => m.quickReply);
-  const data = msg.quickReply.items.find((i) => i.action.label === "新增行動").action.data;
+  const data = msg.quickReply.items.find((i) => i.action.label === "新建行動").action.data;
   await ctx.flow.handlePostback({ source: { userId: "Ukuo" } }, new URLSearchParams(data));
   assert.equal(ctx.calls.actions.length, 1);
   // 同一個按鈕再按一次 → 失效
   await ctx.flow.handlePostback({ source: { userId: "Ukuo" } }, new URLSearchParams(data));
   assert.equal(ctx.calls.actions.length, 1);
+});
+
+test("發文日後已有行動頁但 AI 說無關 → 規則視為已有，待確認不建", async (t) => {
+  const ctx = setup({ cands: { A: [{ id: "x1", title: "要出狀", url: "u" }], B: [] }, dedupe: { verdict: "none", action_id: null, reason: "" } });
+  await sendAndProcess(t, ctx, [fileEvent()]);
+  assert.equal(ctx.calls.actions.length, 0);
+  assert.equal(ctx.calls.appends.length, 0);
+  assert.match(allText(ctx.pushes), /待確認：發文日後已經有行動或研究頁/);
+});
+
+test("期限已過且沒有行動 → 不建，問", async (t) => {
+  const ctx = setup({ today: "2026-12-20T09:00:00+08:00" });
+  await sendAndProcess(t, ctx, [fileEvent()]);
+  assert.equal(ctx.calls.actions.length, 0);
+  assert.match(allText(ctx.pushes), /期限 2026-12-18 已經過了/);
+});
+
+test("查重決策", () => {
+  assert.equal(rules.decideDedupe({}).kind, "create");
+  assert.equal(rules.decideDedupe({ B: [{ id: "b" }], dup: { verdict: "none" } }).kind, "create");
+  assert.equal(rules.decideDedupe({ B: [{ id: "b" }], dup: { verdict: "same", action_id: "b" } }).kind, "append");
+  assert.equal(rules.decideDedupe({ B: [{ id: "b" }], dup: { verdict: "same", action_id: "zzz" } }).kind, "create");
+  assert.equal(rules.decideDedupe({ A: [{ id: "a" }], dup: { verdict: "none" } }).kind, "pending");
+  assert.equal(rules.decideDedupe({ A: [{ id: "a" }], dup: { verdict: "unsure", action_id: "a" } }).hit.id, "a");
 });
 
 test("多件候選 → 不寫入，請傳送者選；選了才處理", async (t) => {

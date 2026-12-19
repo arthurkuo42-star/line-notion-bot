@@ -463,6 +463,8 @@ function readAction(page) {
     type: p["類型"]?.select?.name || null,
     caseIds: (p["案件"]?.relation || []).map((r) => r.id),
     people: (p["負責人"]?.people || []).map((u) => u.name).filter(Boolean),
+    done: !!p["律師已完成"]?.checkbox,
+    created: page.created_time?.slice(0, 10) || null,
   };
 }
 
@@ -572,6 +574,48 @@ async function findCasesByClientNames(names) {
     }
   }
   return [...found.values()];
+}
+
+// 行動頁查重候選（通用規則第 3 點）：同主案件、類型「行動」或「研究」
+//   A＝觸發日（含）之後建立（含已完成）；B＝之前建立、尚未完成
+async function listDedupeCandidates(caseId, triggerISO) {
+  const pages = await queryAll(
+    {
+      database_id: ACTION_DB(),
+      filter: {
+        and: [
+          { property: "案件", relation: { contains: caseId } },
+          { or: [{ property: "類型", select: { equals: "行動" } }, { property: "類型", select: { equals: "研究" } }] },
+        ],
+      },
+      sorts: [{ timestamp: "created_time", direction: "descending" }],
+    },
+    200
+  );
+  const list = pages.map(readAction);
+  const A = list.filter((a) => a.created && a.created >= triggerISO);
+  const B = list.filter((a) => !(a.created && a.created >= triggerISO) && !a.done && !DONE_PROGRESS.includes(a.progress));
+  return { A, B };
+}
+
+async function getAction(pageId) {
+  return readAction(await notion.pages.retrieve({ page_id: pageId }));
+}
+
+async function updateActionDue(pageId, dueISO) {
+  await notion.pages.update({ page_id: pageId, properties: { 截止日期: { date: { start: dueISO } } } });
+}
+
+// 既有行動：只在「行動重點」callout 既有內容後追加，其他欄位不動；寫完讀回驗證
+async function appendToKeyPoints(pageId, lines) {
+  const blocks = await listBlocksDeep(pageId, 0, 1);
+  const target = blocks.find((b) => b.type === "callout" && blockText(b).includes("行動重點"));
+  if (!target) return { status: "no-callout" };
+  const items = lines.map((l) => ({ type: "numbered_list_item", numbered_list_item: { rich_text: rt(l) } }));
+  await notion.blocks.children.append({ block_id: target.id, children: items });
+  const after = await listBlocksDeep(target.id, 0, 0);
+  const verified = after.some((b) => blockText(b) === lines[0]);
+  return { status: "appended", verified };
 }
 
 // 同一主案件、在 sinceISO（含）之後建立的行動（含已完成）
@@ -741,15 +785,16 @@ async function createLetterAction({ title, caseId, dueISO, progress, ownerIds, l
     名稱: { title: rt(title) },
     類型: { select: { name: "行動" } },
     律師進度: { status: { name: progress } },
+    重要性: { select: { name: "等待分類" } },
+    優先級: { select: { name: "等待分類" } },
   };
   if (caseId) properties["案件"] = { relation: [{ id: caseId }] };
   if (dueISO) properties["截止日期"] = { date: { start: dueISO } };
   if (ownerIds?.length) properties["負責人"] = { people: ownerIds.map((id) => ({ id })) };
-  if (computed) properties["備註"] = { rich_text: rt("截止日以 LINE 收文日推算，請核對送達日") };
 
   const keyItems = items.map((r) => ({
     type: "numbered_list_item",
-    numbered_list_item: { rich_text: rt(`${r.item}（原文期限：${r.deadline_text || "未載"}${r.deadline?.date ? `；截止 ${r.deadline.date}` : ""}）`) },
+    numbered_list_item: { rich_text: rt(`${r.item}（原文期限：${r.deadline_text || "未載"}${r.deadline?.date ? `；截止 ${r.deadline.date}${r.deadline.basis === "computed" ? "，推算，請核對送達日" : ""}` : ""}）`) },
   }));
   const todoItems = items.map((r) => ({ type: "to_do", to_do: { rich_text: rt(r.item), checked: false } }));
   if (computed) todoItems.push({ type: "to_do", to_do: { rich_text: rt("核對實際送達日，必要時修正截止日"), checked: false } });
@@ -762,10 +807,19 @@ async function createLetterAction({ title, caseId, dueISO, progress, ownerIds, l
 
   const v = (x) => x || "未辨識";
   children.push({ type: "paragraph", paragraph: { rich_text: rt(`發文：${v(letter.court)} ${letter.division || ""}　${v(letter.issue_date)}　${v(letter.document_no)}`) } });
-  if (computed) children.push({ type: "paragraph", paragraph: { rich_text: rt("⚠️ 截止日期以 LINE 收文日推算（並提前預留天數），請核對送達日。") } });
+  if (computed) children.push({ type: "paragraph", paragraph: { rich_text: rt("⚠️ 截止日期為推算，請核對送達日（以 LINE 收文日起算，始日不算入，再提前 2 天）。") } });
   if (receiptPageId) children.push({ type: "paragraph", paragraph: { rich_text: mentionPage(receiptPageId, "收文記錄：") } });
 
-  return notion.pages.create({ parent: { database_id: ACTION_DB() }, properties, children: children.slice(0, 100) });
+  const page = await notion.pages.create({ parent: { database_id: ACTION_DB() }, properties, children: children.slice(0, 100) });
+  // 寫完讀回驗證
+  let verified = false;
+  try {
+    const back = await notion.pages.retrieve({ page_id: page.id });
+    verified = plain(back.properties["名稱"]) === title;
+  } catch {
+    verified = false;
+  }
+  return { ...page, verified };
 }
 
 async function updateActionProgress(pageId, progress) {
@@ -796,6 +850,10 @@ module.exports = {
   isConfigured,
   findCasesByClientNames,
   listActionsSince,
+  listDedupeCandidates,
+  getAction,
+  updateActionDue,
+  appendToKeyPoints,
   getTemplate,
   insertIntoCallout,
   toCreatable,
