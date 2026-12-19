@@ -21,6 +21,7 @@ const ai = require("./ai");
 const h = require("./hearing");
 const { buildBriefing, packMessages } = require("./briefing");
 const { createLetterFlow } = require("./letters");
+const { createRoutineTrigger } = require("./routine");
 const dropbox = require("../dropbox");
 
 // 往回看 4 天：週五傍晚的庭要到週一早上才問，中間隔了週末
@@ -65,6 +66,7 @@ function registerAssistantBot(app) {
 
   const client = new line.messagingApi.MessagingApiClient({ channelAccessToken });
   const blobClient = new line.messagingApi.MessagingApiBlobClient({ channelAccessToken });
+  const routine = createRoutineTrigger();
   const calendars = loadCalendars();
   const askable = calendars.filter((c) => c.lineUserId);
   const byUser = new Map(askable.map((c) => [c.lineUserId, c]));
@@ -378,6 +380,7 @@ function createBot({ client, blobClient, calendars = [], askable, byUser, staff 
       const t = msg.text.trim();
       if (await letters.handleText(event, t)) return;
       if (/^(小幫手)?狀態$/.test(t)) return replyStatus(event, cal);
+      if (/^進行$/.test(t)) return reply(event, text(await routine.fire(cal)));
       if (/^晨報$/.test(t)) {
         if (!calendar.isConfigured() || !store.isConfigured()) {
           return reply(event, text("晨報需要先設定好 Google 行事曆與 Notion 資料庫。"));
