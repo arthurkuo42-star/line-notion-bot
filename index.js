@@ -49,6 +49,17 @@ const ALLOWED_USER_IDS = new Set(
     .filter(Boolean)
 );
 
+if (ALLOWED_USER_IDS.size === 0) {
+  console.warn("⚠️ 主帳號未設定 ALLOWED_USER_IDS：目前任何加好友的人都能寫入 Notion。要開放的人傳「我的ID」取得 userId 後，填進 Railway（逗號分隔）。");
+} else {
+  console.log(`🔒 主帳號白名單：${ALLOWED_USER_IDS.size} 人`);
+}
+
+// 傳「我的ID」回覆自己的 userId（白名單外的人也能查，方便設定；不會處理任何其他內容）
+function isWhoAmI(event) {
+  return event?.type === "message" && event.message?.type === "text" && /^我的\s*ID$/i.test(event.message.text.trim());
+}
+
 function isAllowed(userId) {
   if (ALLOWED_USER_IDS.size === 0) {
     console.warn(`⚠️ 未設定 ALLOWED_USER_IDS，放行 userId=${userId}`);
@@ -96,6 +107,12 @@ app.post("/webhook", line.middleware(lineConfig), async (req, res) => {
   const events = req.body.events;
   for (const event of events) {
     const uid = event?.source?.userId;
+    if (isWhoAmI(event) && event.replyToken && uid) {
+      await lineClient
+        .replyMessage({ replyToken: event.replyToken, messages: [{ type: "text", text: `您的 LINE userId：\n${uid}` }] })
+        .catch((e) => console.error("回覆 userId 失敗：", e?.body || e?.message));
+      continue;
+    }
     if (!isAllowed(uid) || isDuplicate(event)) continue;
     try {
       if (event.type === "postback") {

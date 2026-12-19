@@ -28,6 +28,7 @@ const logs = new Map();
 let seq = 0;
 const created = [];
 const caseUpdates = [];
+let ambiguousOnce = false;
 
 mock("calendar.js", { isConfigured: () => true, listEvents: async () => events });
 mock("store.js", {
@@ -52,9 +53,13 @@ mock("store.js", {
   getCase: async (id) => ({ id, name: "115C001 王小明 給付價金" }),
   fillCaseNoIfEmpty: async () => {},
   updateCaseNextHearing: async (id, when) => caseUpdates.push({ id, when }),
-  createHearingRecord: async (r) => {
+  writeHearingRecord: async (r) => {
+    if (ambiguousOnce && !r.targetPageId) {
+      ambiguousOnce = false;
+      return { status: "ambiguous", pages: [{ id: "pA", title: "20261222-王小明-準備", url: "https://notion.so/pA" }, { id: "pB", title: "20261222-王小明-言辯", url: "https://notion.so/pB" }] };
+    }
     created.push(r);
-    return { url: "https://notion.so/record1" };
+    return { status: "written", page: { id: "rec1", url: "https://notion.so/record1" }, created: !r.targetPageId, warnings: [] };
   },
 });
 mock("ai.js", {
@@ -132,14 +137,37 @@ test("律師回覆 → 等 20 秒整理 → 草稿卡片 → 寫入 Notion", asy
   await bot.handleEvent(postback(`a=confirm&r=${log.id}`));
   assert.equal(created.length, 1);
   assert.equal(created[0].caseId, "case1");
-  assert.equal(created[0].notionUserId, "n1");
-  assert.deepEqual(caseUpdates, [{ id: "case1", when: "2027-01-20T14:30:00+08:00" }]);
+  assert.equal(created[0].ownerId, "n1");
+  assert.equal(created[0].eventId, "ev1");
+  assert.match(created[0].title, /^\d{8}-王小明-言詞辯論$/);
+  assert.deepEqual(caseUpdates, [], "不再更新主案件「下次開庭」");
+  assert.match(replied.at(-1).messages[0].text, /下次庭期已寫在頁面最上方/);
   assert.equal(logs.get(log.id).status, "已寫入");
-  assert.match(replied.at(-1).messages[0].text, /已寫入/);
+  assert.match(replied.at(-1).messages[0].text, /寫入/);
 
   // 連按第二次不會重複寫
   await bot.handleEvent(postback(`a=confirm&r=${log.id}`));
   assert.equal(created.length, 1);
+});
+
+test("同一天有好幾頁開庭記錄 → 不寫，請律師選；選了才寫入那一頁", async () => {
+  const log = await require("../assistant/store").createLog({
+    title: "12/22 115訴4768 準備", status: "草稿待確認", lawyer: "郭律師", caseId: "case1", eventKey: "cal|evAmb",
+    draft: { opponent_points: [], judge_views: [], our_response: ["x"], todos: [], next_hearing: null, other_notes: null },
+  });
+  ambiguousOnce = true;
+  const before = created.length;
+  await bot.handleEvent(postback(`a=confirm&r=${log.id}`));
+  assert.equal(created.length, before);
+  assert.equal(logs.get(log.id).status, "草稿待確認");
+  const msg = replied.at(-1).messages[0];
+  assert.match(msg.text, /判斷不出是哪一頁/);
+  const btn = msg.quickReply.items[1].action;
+  await bot.handleEvent(postback(btn.data));
+  assert.equal(created.length, before + 1);
+  assert.equal(created.at(-1).targetPageId, "pB");
+  assert.equal(logs.get(log.id).status, "已寫入");
+  assert.match(replied.at(-1).messages[0].text, /既有的開庭記錄/);
 });
 
 test("沒有待回報的庭期時，訊息不會被亂記", async () => {

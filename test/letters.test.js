@@ -267,7 +267,7 @@ test("找不到案件 → 等關鍵字；關鍵字找到一件就處理", async 
   assert.equal(await ctx.flow.handleText({ source: { userId: "Uother" } }, "隨便"), false);
 });
 
-test("純開庭通知：只建收文記錄，提醒確認行事曆並附更新按鈕", async (t) => {
+test("純開庭通知：只建收文記錄，提醒確認行事曆，不改下次開庭", async (t) => {
   const hearingLetter = {
     ...sampleLetter,
     letter_type: "開庭通知",
@@ -282,10 +282,9 @@ test("純開庭通知：只建收文記錄，提醒確認行事曆並附更新�
   const out = allText(ctx.pushes);
   assert.match(out, /行動：不需行動/);
   assert.match(out, /請確認行事曆/);
-  const btn = ctx.pushes.flatMap((p) => p.messages).find((m) => m.quickReply)?.quickReply.items[0].action;
-  assert.equal(btn.label, "更新下次開庭");
-  await ctx.flow.handlePostback({ source: { userId: "Ukuo" } }, new URLSearchParams(btn.data));
-  assert.deepEqual(ctx.calls.nextHearing[0], ["case1", "2027-01-12T14:30:00+08:00"]);
+  assert.match(out, /由工作追蹤排程更新/);
+  assert.equal(ctx.pushes.flatMap((p) => p.messages).some((m) => m.quickReply), false, "不再有更新下次開庭按鈕");
+  assert.equal(ctx.calls.nextHearing.length, 0);
 });
 
 test("不是函文 → 不處理", async (t) => {

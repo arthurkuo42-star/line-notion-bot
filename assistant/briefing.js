@@ -117,12 +117,12 @@ async function buildBriefing({ now = new Date(), calendars, lawyers, deps }) {
     async function render(list, { newestFirst = false } = {}) {
       const sorted = newestFirst ? [...list].reverse() : list;
       const out = [];
-      for (const a of sorted.slice(0, MAX_PER_GROUP)) {
+      // 2026-12-19：逾期提醒由晨報負責，全部列出（不設筆數上限），每筆都寫所屬案件
+      for (const a of sorted) {
         const c = await caseLabel(a);
         const who = [a.progress, a.people.join("、")].filter(Boolean).join("／");
-        out.push(`・[${md(a.due)}] ${a.title}${c ? `｜${c}` : ""}${who ? `｜${who}` : ""}`);
+        out.push(`・[${md(a.due)}] ${a.title}｜${c || "（未關聯案件）"}${who ? `｜${who}` : ""}`);
       }
-      if (sorted.length > MAX_PER_GROUP) out.push(`　…還有 ${sorted.length - MAX_PER_GROUP} 筆`);
       return out;
     }
 
@@ -208,11 +208,29 @@ async function buildBriefing({ now = new Date(), calendars, lawyers, deps }) {
 }
 
 // LINE 每則文字上限 5000 字、一次最多 5 則：把各段落裝進最少的訊息
-function packMessages(sections, limit = 4800) {
+// LINE 每則上限 5000 字、一次最多 5 則。太長的段落按行拆開，不截掉逾期清單
+function packMessages(sections, limit = 4800, maxMessages = 5) {
+  const pieces = [];
+  for (const sec of sections) {
+    if (sec.length <= limit) {
+      pieces.push(sec);
+      continue;
+    }
+    let chunk = "";
+    for (const line of sec.split("\n")) {
+      const l = line.length > limit ? line.slice(0, limit) : line;
+      if (chunk && chunk.length + l.length + 1 > limit) {
+        pieces.push(chunk);
+        chunk = l;
+      } else {
+        chunk = chunk ? `${chunk}\n${l}` : l;
+      }
+    }
+    if (chunk) pieces.push(chunk);
+  }
   const msgs = [];
   let cur = "";
-  for (const s of sections) {
-    const piece = s.length > limit ? `${s.slice(0, limit - 20)}\n…（內容過長已截斷）` : s;
+  for (const piece of pieces) {
     if (cur && cur.length + piece.length + 2 > limit) {
       msgs.push(cur);
       cur = piece;
@@ -221,7 +239,12 @@ function packMessages(sections, limit = 4800) {
     }
   }
   if (cur) msgs.push(cur);
-  return msgs.slice(0, 5);
+  if (msgs.length > maxMessages) {
+    const kept = msgs.slice(0, maxMessages);
+    kept[maxMessages - 1] = `${kept[maxMessages - 1].slice(0, limit - 40)}\n…（超過 LINE 一次 5 則的上限，其餘請看 Notion）`;
+    return kept;
+  }
+  return msgs;
 }
 
 module.exports = { buildBriefing, packMessages };

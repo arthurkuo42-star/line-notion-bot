@@ -118,6 +118,23 @@ function nameCandidates(title) {
 }
 
 // ── 時間（台北時間 UTC+8，無日光節約）────────────────────
+// 從主案件名稱抓「姓名或公司」（開庭記錄命名用）
+//   113A027-鉑林科技-解除契約等 → 鉑林科技；115C001 王小明 給付價金 → 王小明
+//   20261209_01_新案面談_賴可芯 → 賴可芯；1140101-1161231易肯納國際企業有限公司 → 易肯納國際企業有限公司
+function partyFromCaseName(name) {
+  const tokens = String(name || "")
+    .split(/[-_\s－]+/)
+    .map((t) => t.replace(/^[0-9A-Za-z]+/, "").trim())
+    .filter((t) => t && !/^(新案面談|舊案面談)$/.test(t));
+  return tokens[0] || "";
+}
+
+// 開庭記錄名稱：YYYYMMDD-姓名或公司-事件類型（和案件建檔週排程同格式）
+function hearingRecordTitle(dateISO, caseName, type) {
+  const party = partyFromCaseName(caseName) || "未連結案件";
+  return `${String(dateISO).replace(/-/g, "")}-${party}-${type || "開庭"}`;
+}
+
 const TPE_OFFSET = 8 * 60 * 60 * 1000;
 
 function tpeParts(date) {
@@ -275,6 +292,8 @@ function looksLikeHearingWithoutCaseNo(event) {
 }
 
 module.exports = {
+  partyFromCaseName,
+  hearingRecordTitle,
   nextBriefingTime,
   briefingConfig,
   tpeStartOfDay,

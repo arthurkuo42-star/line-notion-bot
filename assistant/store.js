@@ -189,13 +189,6 @@ async function findCasesByNames(names) {
   return [...found.values()];
 }
 
-async function updateCaseNextHearing(caseId, startISO) {
-  await notion.pages.update({
-    page_id: caseId,
-    properties: { 下次開庭: { date: { start: startISO } } },
-  });
-}
-
 // 案號欄是空的才補上（不覆蓋人工填的值）
 async function fillCaseNoIfEmpty(caseId, caseNo) {
   const c = await getCase(caseId);
@@ -206,65 +199,253 @@ async function fillCaseNoIfEmpty(caseId, caseNo) {
   });
 }
 
-// ── 開庭記錄（寫進案件行動總表，版面比照「開庭記錄」模板）──
-function callout(title, color, items, { todo = false } = {}) {
-  const children = [{ type: "divider", divider: {} }];
-  const clean = (items || []).map((s) => String(s || "").trim()).filter(Boolean);
-  const list = clean.length ? clean : ["（律師未提及）"];
-  for (const item of list) {
-    if (todo && clean.length) {
-      children.push({ type: "to_do", to_do: { rich_text: rt(item), checked: false } });
-    } else {
-      children.push({ type: "bulleted_list_item", bulleted_list_item: { rich_text: rt(item) } });
-    }
+// ── 開庭記錄（2026-12-19 分工規則）────────────────────
+// 1. 先找「案件建檔週排程」建好的頁：同主案件、類型＝開庭記錄、紀錄日期＝開庭日
+//    多頁時以正文「EventID: {id}」或名稱含庭別判斷；判斷不了就不寫，回傳 ambiguous
+// 2. 找不到才用開庭記錄模板新建（名稱 YYYYMMDD-姓名或公司-事件類型、律師進度＝律師未開始、備註不填）
+//    新建時正文最底加「EventID: {eventId} @ {YYYY-MM-DD}」
+// 3. 律師口述插在頁面最上方；AI 整理的四段插進模板四個 callout 的分隔線下方（原本的空白段落不動）
+// 4. 不寫主案件「下次開庭」（只由工作追蹤排程更新），律師說的庭期寫在口述區塊供暫填
+const axios = require("axios");
+
+// 新版 API（2025-09-03）才有「套用模板建頁」和「插到最上方（position: start）」
+const NEW_API_VERSION = "2025-09-03";
+async function notionRaw(method, path, data) {
+  const res = await axios({
+    method,
+    url: `https://api.notion.com/v1/${path}`,
+    data,
+    headers: {
+      Authorization: `Bearer ${process.env.NOTION_TOKEN}`,
+      "Notion-Version": NEW_API_VERSION,
+      "Content-Type": "application/json",
+    },
+    timeout: 30000,
+  });
+  return res.data;
+}
+
+const HEARING_CALLOUTS = [
+  { key: "opponent_points", title: "對造攻擊的點", color: "orange_background" },
+  { key: "judge_views", title: "法官想法", color: "pink_background" },
+  { key: "our_response", title: "我方回覆", color: "green_background" },
+  { key: "todos", title: "接下來要做的事", color: "purple_background", todo: true },
+];
+
+function todoLines(draft) {
+  return (draft.todos || []).filter((t) => t && t.task).map((t) => (t.due_date ? `${t.task}（期限 ${t.due_date}）` : t.task));
+}
+
+function calloutItems(draft, spec) {
+  const list = (spec.todo ? todoLines(draft) : draft[spec.key] || []).map((s) => String(s || "").trim()).filter(Boolean);
+  return list.map((s) =>
+    spec.todo
+      ? { type: "to_do", to_do: { rich_text: rt(s), checked: false } }
+      : { type: "bulleted_list_item", bulleted_list_item: { rich_text: rt(s) } }
+  );
+}
+
+function blockText(b) {
+  const body = b[b.type] || {};
+  return (body.rich_text || []).map((t) => t.plain_text || t.text?.content || "").join("");
+}
+
+function walk(blocks, fn) {
+  for (const b of blocks || []) {
+    fn(b);
+    if (b.children) walk(b.children, fn);
   }
+}
+
+function findCallout(blocks, title) {
+  let hit = null;
+  walk(blocks, (b) => {
+    if (!hit && b.type === "callout" && blockText(b).includes(title)) hit = b;
+  });
+  return hit;
+}
+
+function nextHearingLine(draft) {
+  const nh = draft?.next_hearing;
+  if (!nh?.date) return "下次開庭（律師口述）：未提及";
+  const time = nh.time && /^([01]\d|2[0-3]):[0-5]\d$/.test(nh.time) ? ` ${nh.time}` : "";
+  return `下次開庭（律師口述）：${nh.date}${time}${nh.type ? ` ${nh.type}` : ""}`;
+}
+
+function oralBlock({ draft, rawText }) {
+  const children = [{ type: "paragraph", paragraph: { rich_text: rt(nextHearingLine(draft)) } }];
+  if (draft?.other_notes) children.push({ type: "paragraph", paragraph: { rich_text: rt(`其他：${draft.other_notes}`) } });
+  if (rawText) children.push({ type: "paragraph", paragraph: { rich_text: rt(`原話：${String(rawText).slice(0, 20000)}`) } });
   return {
     type: "callout",
     callout: {
-      rich_text: rt(title),
-      icon: { type: "emoji", emoji: "💡" },
-      color,
+      rich_text: rt("律師口述（泓品小幫手）"),
+      icon: { type: "emoji", emoji: "🎙️" },
+      color: "gray_background",
       children,
     },
   };
 }
 
-async function createHearingRecord({ title, caseId, dateISO, notionUserId, draft, rawText, note }) {
-  const todoLines = (draft.todos || []).filter((t) => t && t.task).map((t) => (t.due_date ? `${t.task}（期限 ${t.due_date}）` : t.task));
+const eventIdLine = (eventId, dateISO) => `EventID: ${eventId} @ ${dateISO}`;
 
+// 同主案件、開庭日的開庭記錄
+async function findHearingPages(caseId, dateISO) {
+  const res = await notion.databases.query({
+    database_id: ACTION_DB(),
+    filter: {
+      and: [
+        { property: "類型", select: { equals: "開庭記錄" } },
+        { property: "案件", relation: { contains: caseId } },
+        { property: "紀錄日期", date: { equals: dateISO } },
+      ],
+    },
+    page_size: 20,
+  });
+  return res.results.map((p) => ({ id: p.id, url: p.url, title: plain(p.properties["名稱"]) }));
+}
+
+// 多頁時挑出唯一的那一頁：先比 EventID 行，再比名稱裡的庭別
+async function pickHearingPage(pages, { eventId, type }) {
+  if (pages.length === 0) return { status: "none" };
+  if (pages.length === 1) return { status: "found", page: pages[0] };
+  if (eventId) {
+    const byEvent = [];
+    for (const p of pages) {
+      const blocks = await listBlocksDeep(p.id, 0, 0);
+      let has = false;
+      walk(blocks, (b) => {
+        const t = blockText(b);
+        if (t.includes("EventID") && t.includes(eventId)) has = true;
+      });
+      if (has) byEvent.push(p);
+    }
+    if (byEvent.length === 1) return { status: "found", page: byEvent[0] };
+  }
+  if (type) {
+    const byType = pages.filter((p) => p.title.includes(type));
+    if (byType.length === 1) return { status: "found", page: byType[0] };
+  }
+  return { status: "ambiguous", pages };
+}
+
+async function waitForTemplate(pageId, tries = 8) {
+  for (let i = 0; i < tries; i++) {
+    const res = await notion.blocks.children.list({ block_id: pageId, page_size: 10 });
+    if (res.results.length) return true;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return false;
+}
+
+// 用開庭記錄模板新建；模板套用失敗就用簡易版面（四個 callout）
+async function createHearingPage({ title, caseId, dateISO, ownerId }) {
   const properties = {
     名稱: { title: rt(title) },
     類型: { select: { name: "開庭記錄" } },
     紀錄日期: { date: { start: dateISO } },
+    律師進度: { status: { name: "律師未開始" } },
   };
   if (caseId) properties["案件"] = { relation: [{ id: caseId }] };
-  if (notionUserId) properties["負責人"] = { people: [{ id: notionUserId }] };
-  if (note) properties["備註"] = { rich_text: rt(note) };
+  if (ownerId) properties["負責人"] = { people: [{ id: ownerId }] };
 
-  const children = [
-    callout("對造攻擊的點", "orange_background", draft.opponent_points),
-    callout("法官想法", "pink_background", draft.judge_views),
-    callout("我方回覆", "green_background", draft.our_response),
-    callout("接下來要做的事", "purple_background", todoLines, { todo: true }),
-  ];
-  if (draft.other_notes) {
-    children.push({ type: "paragraph", paragraph: { rich_text: rt(`其他：${draft.other_notes}`) } });
+  const templateId = process.env.NOTION_HEARING_TEMPLATE_ID;
+  const warnings = [];
+  if (templateId) {
+    try {
+      const page = await notionRaw("post", "pages", {
+        parent: { database_id: ACTION_DB() },
+        properties,
+        template: { type: "template_id", template_id: templateId },
+      });
+      if (!(await waitForTemplate(page.id))) warnings.push("模板內容還沒套用完成，四段內容改放在頁面下方");
+      // 模板可能帶入自己的預設值：再設一次律師進度等欄位
+      await notion.pages.update({ page_id: page.id, properties });
+      return { page, warnings };
+    } catch (err) {
+      console.error("🤖 用開庭記錄模板建頁失敗，改用簡易版面：", err?.response?.data || err?.message);
+      warnings.push("開庭記錄模板套用失敗，改用簡易版面");
+    }
+  } else {
+    warnings.push("沒有設定 NOTION_HEARING_TEMPLATE_ID，用簡易版面");
   }
-  if (rawText) {
-    children.push({
-      type: "toggle",
-      toggle: {
-        rich_text: rt("律師原話（由泓品小幫手記錄）"),
-        children: [{ type: "paragraph", paragraph: { rich_text: rt(rawText.slice(0, 20000)) } }],
-      },
-    });
-  }
-
-  return notion.pages.create({
+  const page = await notion.pages.create({
     parent: { database_id: ACTION_DB() },
     properties,
-    children,
+    children: HEARING_CALLOUTS.map((s) => ({
+      type: "callout",
+      callout: {
+        rich_text: rt(s.title),
+        icon: { type: "emoji", emoji: "💡" },
+        color: s.color,
+        children: [{ type: "divider", divider: {} }],
+      },
+    })),
   });
+  return { page, warnings };
+}
+
+// 把口述與四段內容寫進頁面（既有頁或新建頁都一樣）
+async function fillHearingPage(pageId, { draft, rawText, eventLine }) {
+  const warnings = [];
+  const blocks = await listBlocksDeep(pageId, 0, 3);
+
+  // 四段：插在各 callout 的分隔線（錨點）後面；找不到 callout 的放頁面最下方
+  const leftovers = [];
+  for (const spec of HEARING_CALLOUTS) {
+    const items = calloutItems(draft, spec);
+    if (!items.length) continue;
+    const target = findCallout(blocks, spec.title);
+    if (!target) {
+      leftovers.push({ type: "paragraph", paragraph: { rich_text: rt(spec.title) } }, ...items);
+      continue;
+    }
+    const divider = (target.children || []).find((k) => k.type === "divider");
+    await notion.blocks.children.append({ block_id: target.id, children: items, ...(divider ? { after: divider.id } : {}) });
+  }
+  if (leftovers.length) {
+    await notion.blocks.children.append({ block_id: pageId, children: leftovers.slice(0, 100) });
+    warnings.push("頁面上找不到部分段落（callout），那些內容放在頁面最下方");
+  }
+
+  // 律師口述：插到最上方；新版 API 不接受就放最下方並回報
+  const oral = oralBlock({ draft, rawText });
+  try {
+    await notionRaw("patch", `blocks/${pageId}/children`, { children: [oral], position: { type: "start" } });
+  } catch (err) {
+    console.error("🤖 律師口述插到最上方失敗：", err?.response?.data || err?.message);
+    await notion.blocks.children.append({ block_id: pageId, children: [oral] });
+    warnings.push("律師口述沒辦法插到最上方，先放在頁面最下方");
+  }
+
+  if (eventLine) {
+    await notion.blocks.children.append({ block_id: pageId, children: [{ type: "paragraph", paragraph: { rich_text: rt(eventLine) } }] });
+  }
+  return warnings;
+}
+
+// 主流程：回傳 { status: "written", page, created, warnings } 或 { status: "ambiguous", pages }
+async function writeHearingRecord({ caseId, dateISO, eventId, type, title, ownerId, draft, rawText, targetPageId }) {
+  let page = null;
+  let created = false;
+  let warnings = [];
+  if (targetPageId) {
+    const p = await notion.pages.retrieve({ page_id: targetPageId });
+    page = { id: p.id, url: p.url };
+  } else if (caseId) {
+    const pick = await pickHearingPage(await findHearingPages(caseId, dateISO), { eventId, type });
+    if (pick.status === "ambiguous") return pick;
+    if (pick.status === "found") page = pick.page;
+  }
+  if (!page) {
+    const r = await createHearingPage({ title, caseId, dateISO, ownerId });
+    page = { id: r.page.id, url: r.page.url };
+    created = true;
+    warnings = r.warnings;
+  }
+  const eventLine = created && eventId ? eventIdLine(eventId, dateISO) : null;
+  warnings.push(...(await fillHearingPage(page.id, { draft, rawText, eventLine })));
+  return { status: "written", page, created, warnings };
 }
 
 // ── 晨報用 ───────────────────────────────────────────
@@ -457,7 +638,7 @@ function toCreatable(block) {
   return out;
 }
 
-async function listBlocksDeep(blockId, depth = 0) {
+async function listBlocksDeep(blockId, depth = 0, maxDepth = 2) {
   const out = [];
   let cursor;
   do {
@@ -465,8 +646,8 @@ async function listBlocksDeep(blockId, depth = 0) {
     out.push(...res.results);
     cursor = res.has_more ? res.next_cursor : undefined;
   } while (cursor);
-  if (depth < 2) {
-    for (const b of out) if (b.has_children) b.children = await listBlocksDeep(b.id, depth + 1);
+  if (depth < maxDepth) {
+    for (const b of out) if (b.has_children) b.children = await listBlocksDeep(b.id, depth + 1, maxDepth);
   }
   return out;
 }
@@ -603,9 +784,12 @@ module.exports = {
   caseNoMatches,
   findCasesByCaseNo,
   findCasesByNames,
-  updateCaseNextHearing,
   fillCaseNoIfEmpty,
-  createHearingRecord,
+  writeHearingRecord,
+  findHearingPages,
+  pickHearingPage,
+  nextHearingLine,
+  eventIdLine,
   listDueActions,
   findLastHearingRecord,
   listCasesWithNextHearing,

@@ -258,9 +258,8 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
         hh?.date ? `函文庭期：${hh.date} ${hh.time || ""} ${hh.type || ""} ${hh.courtroom || ""}`.trim() : "函文庭期：未辨識",
         `主案件「下次開庭」目前：${caseInfo.nextHearing ? caseInfo.nextHearing.slice(0, 16).replace("T", " ") : "（空）"}`,
       ];
-      const iso = hh?.date ? (hh.time && /^\d{2}:\d{2}$/.test(hh.time) ? `${hh.date}T${hh.time}:00+08:00` : hh.date) : null;
-      const btns = iso && !dryRun ? qr([{ label: "更新下次開庭", data: `a=lhear&c=${caseInfo.id}&d=${encodeURIComponent(iso)}`, displayText: `下次開庭改為 ${iso.slice(0, 16).replace("T", " ")}` }]) : {};
-      extraMsgs.push(text(lines.join("\n"), btns));
+      lines.push("（主案件「下次開庭」由工作追蹤排程更新，小幫手不改。）");
+      extraMsgs.push(text(lines.join("\n")));
     }
 
     // 4-5 回覆
@@ -341,12 +340,6 @@ function createLetterFlow({ client, blobClient, reply, safePush, calendars = [],
       if (!v || !params.get("p")) return true;
       await store.updateActionProgress(params.get("p"), v);
       await reply(event, text(`已把律師進度改成「${v}」。`));
-      return true;
-    }
-    if (a === "lhear") {
-      if (!params.get("c") || !params.get("d")) return true;
-      await store.updateCaseNextHearing(params.get("c"), params.get("d"));
-      await reply(event, text("已更新主案件的「下次開庭」。行事曆請另外確認。"));
       return true;
     }
 

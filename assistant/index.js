@@ -5,6 +5,8 @@
 //   2. 用法院案號比對 Notion 案件；比不到改比姓名；多件就請律師選
 //   3. 開庭結束 1 小時後私訊負責律師四個問題（20:00 後結束的庭，隔天 08:30 再問）
 //   4. 律師用文字或語音回覆 → AI 整理成四段 → 律師按「寫入 Notion」才寫進案件行動總表
+//      先找案件建檔週排程建好的開庭記錄頁（同案件、同開庭日）寫進去，找不到才用模板新建；
+//      律師口述放頁面最上方；不改主案件「下次開庭」（2026-12-19 分工：只由工作追蹤排程更新）
 //   5. 每場庭的狀態都記在 Notion「小幫手詢問紀錄」，重啟不會重複問
 //   6. （階段 2）每日晨報：ASSISTANT_CALENDARS 裡設 "briefing": true 的律師，週一到週五 07:30 收到；
 //      沒設的話不會自動發，但律師傳「晨報」可以隨時手動看
@@ -570,9 +572,10 @@ function createBot({ client, blobClient, calendars = [], askable, byUser, staff 
     }
 
     if (action === "confirm") return confirmWrite(event, log, cal);
+    if (action === "wpage") return confirmWrite(event, log, cal, params.get("p"));
   }
 
-  async function confirmWrite(event, log, cal) {
+  async function confirmWrite(event, log, cal, targetPageId = null) {
     if (log.status === "已寫入") {
       return reply(event, text(`這場已經寫入過了：\n${log.recordUrl || ""}`));
     }
@@ -585,41 +588,46 @@ function createBot({ client, blobClient, calendars = [], askable, byUser, staff 
 
     try {
       const start = log.start ? new Date(log.start) : new Date();
+      const dateISO = h.tpeISODate(start);
       const type = log.title.split(" ").slice(-1)[0];
-      const page = await store.createHearingRecord({
-        title: `開庭記錄 ${h.fmtTpe(start).split(" ")[0]} ${type}`,
+      const caseInfo = log.caseId ? await store.getCase(log.caseId).catch(() => null) : null;
+      const result = await store.writeHearingRecord({
         caseId: log.caseId,
-        dateISO: h.tpeISODate(start),
-        notionUserId: cal.notionUserId,
+        dateISO,
+        eventId: (log.eventKey || "").split("|")[1] || null,
+        type,
+        title: h.hearingRecordTitle(dateISO, caseInfo?.name, type),
+        ownerId: cal.notionUserId,
         draft: log.draft,
         rawText: log.rawText,
-        note: log.caseId ? "" : `未連結案件（行事曆案號 ${log.caseNo}）`,
+        targetPageId,
       });
 
-      // 開庭記錄一建好就標「已寫入」：後面的步驟就算失敗，重按也不會重複建頁
-      await store.updateLog(log.id, { status: "已寫入", recordUrl: page.url });
+      // 同一天有好幾頁開庭記錄、判斷不出是哪一頁：不寫，請律師選
+      if (result.status === "ambiguous") {
+        await store.updateLog(log.id, { note: `開庭記錄有 ${result.pages.length} 頁，待確認寫入哪一頁` });
+        return reply(
+          event,
+          text(
+            [`「${log.title}」在 Notion 同一天有 ${result.pages.length} 頁開庭記錄，我判斷不出是哪一頁，還沒寫入。請選一頁：`, ...result.pages.map((p) => `・${p.title}\n${p.url}`)].join("\n"),
+            quickReply(result.pages.slice(0, 13).map((p) => ({ label: p.title || "（無名稱）", data: `a=wpage&r=${log.id}&p=${p.id}`, displayText: `寫入：${p.title}` })))
+          )
+        );
+      }
+
+      // 一寫好就標「已寫入」：後面的步驟就算失敗，重按也不會重複寫
+      await store.updateLog(log.id, { status: "已寫入", recordUrl: result.page.url });
       if (focus.get(event.source.userId) === log.id) focus.delete(event.source.userId);
       answered.delete(log.id);
 
-      const extras = [];
       if (log.caseId) {
         await store.fillCaseNoIfEmpty(log.caseId, log.caseNo).catch((e) => console.error("補案號失敗：", e?.body || e));
-        const nh = log.draft.next_hearing;
-        const validDate = nh?.date && /^\d{4}-\d{2}-\d{2}$/.test(nh.date);
-        const validTime = nh?.time && /^([01]\d|2[0-3]):[0-5]\d$/.test(nh.time);
-        if (validDate && nh.date >= h.tpeISODate(new Date())) {
-          const iso = validTime ? `${nh.date}T${nh.time}:00+08:00` : nh.date;
-          try {
-            await store.updateCaseNextHearing(log.caseId, iso);
-            extras.push(`📅 案件「下次開庭」已更新為 ${nh.date}${validTime ? ` ${nh.time}` : ""}`);
-          } catch (e) {
-            console.error("更新下次開庭失敗：", e?.body || e);
-            extras.push("⚠️ 案件「下次開庭」沒有更新成功，請到 Notion 手動填寫");
-          }
-        }
       }
-
-      await reply(event, text([`✅ 已寫入 Notion 開庭記錄`, ...extras, page.url].join("\n")));
+      const lines = [result.created ? "✅ 已新建開庭記錄並寫入" : "✅ 已寫入既有的開庭記錄（建檔排程建的那頁）"];
+      if (log.draft.next_hearing?.date) lines.push(`📅 律師說的下次庭期已寫在頁面最上方（主案件「下次開庭」由工作追蹤排程更新）`);
+      for (const w of result.warnings || []) lines.push(`⚠️ ${w}`);
+      lines.push(result.page.url);
+      await reply(event, text(lines.join("\n")));
     } finally {
       confirming.delete(log.id);
     }
@@ -711,7 +719,7 @@ function createBot({ client, blobClient, calendars = [], askable, byUser, staff 
     if (d.next_hearing?.date) {
       contents.push({
         type: "text",
-        text: `📅 下次開庭：${d.next_hearing.date}${d.next_hearing.time ? ` ${d.next_hearing.time}` : ""}${d.next_hearing.type ? ` ${d.next_hearing.type}` : ""}${caseInfo ? "（寫入時會更新案件頁）" : ""}`,
+        text: `📅 下次開庭：${d.next_hearing.date}${d.next_hearing.time ? ` ${d.next_hearing.time}` : ""}${d.next_hearing.type ? ` ${d.next_hearing.type}` : ""}（寫在開庭記錄最上方，不改主案件「下次開庭」）`,
         size: "sm",
         wrap: true,
         margin: "md",
