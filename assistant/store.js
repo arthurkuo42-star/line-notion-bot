@@ -3,6 +3,7 @@
 //   NOTION_CASE_DB_ID     NEW-事務所案件追蹤
 //   NOTION_ACTION_DB_ID   案件行動總表（開庭記錄寫這裡）
 const { Client } = require("@notionhq/client");
+const { withReviewMark } = require("./review-mark");
 
 const notion = new Client({ auth: process.env.NOTION_TOKEN });
 
@@ -340,12 +341,12 @@ async function waitForTemplate(pageId, tries = 8) {
 
 // 用開庭記錄模板新建；模板套用失敗就用簡易版面（四個 callout）
 async function createHearingPage({ title, caseId, dateISO, ownerId }) {
-  const properties = {
+  const properties = await withReviewMark(notion, ACTION_DB(), {
     名稱: { title: rt(title) },
     類型: { select: { name: "開庭記錄" } },
     紀錄日期: { date: { start: dateISO } },
     律師進度: { status: { name: "律師未開始" } },
-  };
+  });
   if (caseId) properties["案件"] = { relation: [{ id: caseId }] };
   if (ownerId) properties["負責人"] = { people: [{ id: ownerId }] };
 
@@ -763,12 +764,12 @@ async function createReceiptRecord({ title, caseId, receiptISO, letter, fileLine
     console.warn("📨 讀收文記錄範本失敗，改用預設值：", err?.body || err?.message);
     return null;
   });
-  const properties = {
+  const properties = await withReviewMark(notion, ACTION_DB(), {
     ...(tpl?.props || { 律師進度: { status: { name: "律師已結案" } } }),
     名稱: { title: rt(title) },
     類型: { select: { name: "收文記錄" } },
     紀錄日期: { date: { start: receiptISO } },
-  };
+  });
   if (caseId) properties["案件"] = { relation: [{ id: caseId }] };
   const children = [...(tpl?.blocks || []), ...letterInfoBlocks(letter, { fileLine, receiptISO })];
   return notion.pages.create({ parent: { database_id: ACTION_DB() }, properties, children: children.slice(0, 100) });
@@ -780,14 +781,14 @@ async function createLetterAction({ title, caseId, dueISO, progress, ownerIds, l
     console.warn("📨 讀行動範本失敗，改用預設版面：", err?.body || err?.message);
     return null;
   });
-  const properties = {
+  const properties = await withReviewMark(notion, ACTION_DB(), {
     ...(tpl?.props || {}),
     名稱: { title: rt(title) },
     類型: { select: { name: "行動" } },
     律師進度: { status: { name: progress } },
     重要性: { select: { name: "等待分類" } },
     優先級: { select: { name: "等待分類" } },
-  };
+  });
   if (caseId) properties["案件"] = { relation: [{ id: caseId }] };
   if (dueISO) properties["截止日期"] = { date: { start: dueISO } };
   if (ownerIds?.length) properties["負責人"] = { people: ownerIds.map((id) => ({ id })) };
