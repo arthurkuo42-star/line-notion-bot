@@ -8,6 +8,7 @@ const {
 } = require("./claude");
 const { registerArchiveBot } = require("./archive");
 const { registerAssistantBot } = require("./assistant");
+const { registerStaffWeb } = require("./web");
 const {
   createTaskPage,
   createExpensePage,
@@ -603,6 +604,9 @@ registerArchiveBot(app);
 
 // 泓品小幫手：開庭回報（第三個 channel，環境變數未設定時不啟動）
 registerAssistantBot(app);
+
+// 泓品助理管理頁面（/staff，LINE 登入；環境變數未設定時不啟動）
+registerStaffWeb(app);
 
 app.get("/", (req, res) => res.send("LINE Notion Bot 運作中 ✅"));
 
